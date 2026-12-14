@@ -143,24 +143,27 @@ final class DetailSampler {
 
     private func modules(for pid: Int32) -> (records: [ModuleRecord], status: CollectorStatus)? {
         if pid == 0 { return kernelModules().map { ($0, .available) } }
-        let regions = regionModules(for: pid)
-        return PrivateSystem.withTask(pid) { task -> (records: [ModuleRecord], status: CollectorStatus)? in
+        // Query dyld images before falling back to PROC_PIDREGIONPATHINFO:
+        // walking launchd's VM map via PROC_PIDREGIONPATHINFO panics XNU 27.0.1
+        // in vm_entry_lock.c, while TASK_DYLD_INFO + Mach-O headers already yield
+        // every loaded image and its mapped size without touching region locks.
+        if let dyld = PrivateSystem.withTask(pid, { task -> [ModuleRecord]? in
             guard let images = dyldImages(task: task), !images.isEmpty else { return nil }
-            let byPath = Dictionary(uniqueKeysWithValues: (regions ?? []).map { ($0.path, $0) })
             var seen = Set<String>()
             let records = images.compactMap { image -> ModuleRecord? in
                 guard seen.count < Self.maximumModules, seen.insert(image.path).inserted else { return nil }
                 return autoreleasepool {
-                    let region = byPath[image.path]
-                    return ModuleRecord(
+                    ModuleRecord(
                         path: image.path, identifier: "", address: image.address,
-                        size: region?.size ?? imageSize(task: task, address: image.address),
-                        referenceCount: region?.referenceCount ?? 0
+                        size: imageSize(task: task, address: image.address), referenceCount: 0
                     )
                 }
             }
-            return (records.sorted { $0.address < $1.address }, .available)
-        } ?? regions.map { ($0, .partial) }
+            return records.sorted { $0.address < $1.address }
+        }) {
+            return (dyld, .available)
+        }
+        return regionModules(for: pid).map { ($0, .partial) }
     }
 
     private func regionModules(for pid: Int32) -> [ModuleRecord]? {
