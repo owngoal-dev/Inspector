@@ -1,72 +1,60 @@
 import Combine
 import UIKit
 
+typealias PreparedDetail = (snapshot: ProcessDetailSnapshot?, failure: String?)
+
+extension ProcessListModel {
+    func prepare(_ kind: ProcessDetailKind, for identity: ProcessIdentity) async -> PreparedDetail {
+        do {
+            let result = try await details(kind, for: identity)
+            let failure: String? = switch result.status {
+            case .available, .partial: nil
+            case .processExited: String(localized: "This process has ended.")
+            case .permissionDenied: String(localized: "This app isn’t allowed to read that (error \(Int(result.errorCode))).")
+            case .unsupported: String(localized: "This isn’t available on this device.")
+            case .failed: String(localized: "Couldn’t read this data (error \(Int(result.errorCode))).")
+            }
+            return failure == nil ? (result, nil) : (nil, failure)
+        } catch {
+            return (nil, InspectorErrorText.describe(error))
+        }
+    }
+}
+
 final class ProcessDetailViewController: UITableViewController {
     private struct Section {
-        var title: String?
-        var footer: String?
-        var rows: [Row]
+        var title: String?, footer: String? = nil, rows: [Row]
     }
 
     private enum Row {
-        case value(label: String, value: String)
-        case link(title: String, kind: ProcessDetailKind, count: Int?)
-        case text(String)
+        case value(String, String), link(ProcessDetailKind, Int?), text(String)
 
-        // What decides whether a live update can redraw cells in place: the
-        // values move with every sample, the rows around them almost never do.
         var shape: String {
             switch self {
-            case .value(let label, _): "value:\(label)"
-            case .link(let title, _, _): "link:\(title)"
-            case .text: "text"
-            }
-        }
-
-        var copyableText: String? {
-            switch self {
-            case .value(_, let value): value
-            case .link: nil
-            case .text(let text): text
+            case .value(let label, _): "v:\(label)"
+            case .link(let kind, _): "l:\(kind.rawValue)"
+            case .text: "t"
             }
         }
     }
 
-    private let row: ProcessRow
-    private let model: ProcessListModel
+    private var row: ProcessRow!, model: ProcessListModel!
     private var observation: AnyCancellable?
     private var sections: [Section] = []
-    private var summary: ProcessDetailSnapshot?
-    private var summaryFailure: String?
-    private var isSendingSignal = false
-    private var isOpeningDetail = false
-    private var isExporting = false {
-        didSet { updateOptionsItem() }
-    }
+    private var summary: ProcessDetailSnapshot?, summaryFailure: String?
+    private var isSendingSignal = false, isOpeningDetail = false
+    private var isExporting = false { didSet { updateOptionsItem() } }
 
     private var identity: ProcessIdentity { row.record.identity }
     private var liveRow: ProcessRow? { model.row(for: identity) }
-    // Summary carries fields the periodic sample doesn't collect (paths, fd/port
-    // counts); the live sample keeps the dynamic numbers moving between refreshes.
     private var record: ProcessRecord { summary?.process ?? row.record }
     private var stats: ProcessRecord { liveRow?.record ?? record }
-    // The row handed in is a snapshot, so this screen survives the process
-    // exiting and can say so instead of vanishing.
-    private var hasExited: Bool {
-        model.phase == .active && !model.rows.isEmpty && liveRow == nil
-    }
+    private var hasExited: Bool { model.phase == .active && !model.rows.isEmpty && liveRow == nil }
 
-    init(row: ProcessRow, model: ProcessListModel, prepared: PreparedDetail) {
-        self.row = row
-        self.model = model
-        summary = prepared.snapshot
-        summaryFailure = prepared.failure
-        super.init(style: .insetGrouped)
-    }
-
-    @available(*, unavailable)
-    required init?(coder: NSCoder) {
-        fatalError("init(coder:) is not supported")
+    convenience init(row: ProcessRow, model: ProcessListModel, prepared: PreparedDetail) {
+        self.init(style: .insetGrouped)
+        (self.row, self.model) = (row, model)
+        (summary, summaryFailure) = prepared
     }
 
     override func viewDidLoad() {
@@ -75,208 +63,97 @@ final class ProcessDetailViewController: UITableViewController {
         navigationItem.largeTitleDisplayMode = .never
         updateOptionsItem()
         tableView.register(DetailLinkCell.self, forCellReuseIdentifier: "link")
-
-        let refresh = UIRefreshControl()
-        refresh.addTarget(self, action: #selector(refreshPulled), for: .valueChanged)
-        refreshControl = refresh
-
-        // The row that opened a screen stays lit until this one is back.
+        installRefresh { [weak self] in await self?.loadSummary() }
         clearsSelectionOnViewWillAppear = true
-
         observation = model.changes.sink { [weak self] in self?.render() }
         render()
-        // Opened from the list, the summary is already in hand; only a screen
-        // built without one reads here.
-        if summary == nil, summaryFailure == nil {
-            Task { await loadSummary() }
-        }
+        if summary == nil, summaryFailure == nil { Task { await loadSummary() } }
     }
-
-    // MARK: Rendering
 
     private func render() {
         let next = makeSections()
-        let isSameShape = next.count == sections.count && zip(next, sections).allSatisfy { new, old in
-            new.title == old.title && new.footer == old.footer
-                && new.rows.map(\.shape) == old.rows.map(\.shape)
+        let sameShape = next.count == sections.count && zip(next, sections).allSatisfy {
+            $0.title == $1.title && $0.footer == $1.footer && $0.rows.map(\.shape) == $1.rows.map(\.shape)
         }
         sections = next
         guard isViewLoaded else { return }
-        if isSameShape {
+        if sameShape {
             for cell in tableView.visibleCells {
-                guard let indexPath = tableView.indexPath(for: cell) else { continue }
-                configure(cell, with: sections[indexPath.section].rows[indexPath.row])
+                if let ip = tableView.indexPath(for: cell) { configure(cell, with: sections[ip.section].rows[ip.row]) }
             }
         } else {
             tableView.reloadData()
         }
     }
 
-    // The drill-downs sit right under the overview: they are what this screen
-    // is for, and scrolling past every stat to reach them is not.
     private func makeSections() -> [Section] {
-        var result = [overviewSection, detailLinksSection, resourceSection]
-        if !record.executablePath.isEmpty {
-            result.append(Section(title: String(localized: "Executable"), rows: [.text(record.executablePath)]))
+        let overviewFooter = hasExited
+            ? String(localized: "This process is no longer running.")
+            : summaryFailure.map { String(localized: "Couldn’t refresh the details: \($0)") }
+        var resourceRows: [Row] = [
+            .value(String(localized: "CPU"), InspectorFormat.percent(liveRow?.cpuFraction ?? 0)),
+            .value(String(localized: "CPU Time"), InspectorFormat.cpuTime(stats.totalCPUTime, numerator: model.machTimebaseNumerator, denominator: model.machTimebaseDenominator)),
+            .value(String(localized: "Memory Footprint"), InspectorFormat.memoryBytes(stats.physicalFootprint)),
+            .value(String(localized: "Resident Memory"), InspectorFormat.memoryBytes(stats.residentSize)),
+            .value(String(localized: "Virtual Memory"), InspectorFormat.memoryBytes(stats.virtualSize)),
+            .value(String(localized: "Disk Reads"), InspectorFormat.dataBytes(stats.diskBytesRead)),
+            .value(String(localized: "Disk Writes"), InspectorFormat.dataBytes(stats.diskBytesWritten)),
+        ]
+        if record.availability.contains(.network) {
+            resourceRows += [
+                .value(String(localized: "Downloaded"), InspectorFormat.dataBytes(record.networkBytesReceived)),
+                .value(String(localized: "Uploaded"), InspectorFormat.dataBytes(record.networkBytesSent)),
+            ]
         }
-        if !record.arguments.isEmpty {
-            result.append(
-                Section(
-                    title: String(localized: "Command Line"),
-                    rows: [.text(record.arguments.joined(separator: " "))]
-                )
-            )
-        }
-        if let bundle = summary?.bundle {
-            result.append(bundleSection(bundle))
+        var result = [
+            Section(title: String(localized: "Overview"), footer: overviewFooter, rows: [
+                .value(String(localized: "PID"), String(record.pid)),
+                .value(String(localized: "PPID"), String(record.parentPID)),
+                .value(String(localized: "User"), InspectorFormat.user(record.userID)),
+                .value(String(localized: "Priority"), String(record.priority)),
+                .value(String(localized: "Sandbox"), InspectorFormat.sandbox(record.sandboxStatus)),
+            ]),
+            Section(title: String(localized: "More Details"), rows: [
+                .link(.threads, stats.availability.contains(.task) ? Int(stats.threadCount) : nil),
+                .link(.files, record.availability.contains(.fileDescriptors) ? Int(record.fileDescriptorCount) : nil),
+                .link(.ports, record.availability.contains(.ports) ? Int(record.portCount) : nil),
+                .link(.modules, nil),
+            ]),
+            Section(title: String(localized: "Resource Use"), rows: resourceRows),
+        ]
+        if !record.executablePath.isEmpty { result.append(Section(title: String(localized: "Executable"), rows: [.text(record.executablePath)])) }
+        if !record.arguments.isEmpty { result.append(Section(title: String(localized: "Command Line"), rows: [.text(record.arguments.joined(separator: " "))])) }
+        if let b = summary?.bundle {
+            let rows = [
+                (String(localized: "Bundle ID"), b.identifier),
+                (String(localized: "Display Name"), b.displayName),
+                (String(localized: "Version"), b.version),
+                (String(localized: "Requires iOS"), b.minimumOSVersion),
+                (String(localized: "SDK"), b.SDKName),
+            ].enumerated().compactMap { $0 == 0 || !$1.1.isEmpty ? Row.value($1.0, $1.1) : nil }
+            result.append(Section(title: String(localized: "App Bundle"), rows: rows))
         }
         return result
     }
 
-    private var overviewSection: Section {
-        let rows: [Row] = [
-            .value(label: String(localized: "PID"), value: String(record.pid)),
-            .value(label: String(localized: "PPID"), value: String(record.parentPID)),
-            .value(label: String(localized: "User"), value: InspectorFormat.user(record.userID)),
-            .value(
-                label: String(localized: "Priority"),
-                value: String(record.priority)
-            ),
-            .value(label: String(localized: "Sandbox"), value: InspectorFormat.sandbox(record.sandboxStatus)),
-        ]
-        var footer: String?
-        if hasExited {
-            footer = String(localized: "This process is no longer running.")
-        } else if let summaryFailure {
-            footer = String(localized: "Couldn’t refresh the details: \(summaryFailure)")
-        }
-        return Section(title: String(localized: "Overview"), footer: footer, rows: rows)
-    }
-
-    private var detailLinksSection: Section {
-        Section(
-            title: String(localized: "More Details"),
-            rows: [
-                .link(
-                    title: String(localized: "Threads"), kind: .threads,
-                    count: stats.availability.contains(.task) ? Int(stats.threadCount) : nil
-                ),
-                .link(
-                    title: String(localized: "Open Files"), kind: .files,
-                    count: record.availability.contains(.fileDescriptors) ? Int(record.fileDescriptorCount) : nil
-                ),
-                .link(
-                    title: String(localized: "Mach Ports"), kind: .ports,
-                    count: record.availability.contains(.ports) ? Int(record.portCount) : nil
-                ),
-                .link(title: String(localized: "Loaded Modules"), kind: .modules, count: nil),
-            ]
-        )
-    }
-
-    private var resourceSection: Section {
-        var rows: [Row] = [
-            .value(
-                label: String(localized: "CPU"),
-                value: InspectorFormat.percent(liveRow?.cpuFraction ?? 0)
-            ),
-            .value(
-                label: String(localized: "CPU Time"),
-                value: InspectorFormat.cpuTime(
-                    stats.totalCPUTime,
-                    numerator: model.machTimebaseNumerator,
-                    denominator: model.machTimebaseDenominator
-                )
-            ),
-            .value(
-                label: String(localized: "Memory Footprint"),
-                value: InspectorFormat.memoryBytes(stats.physicalFootprint)
-            ),
-            .value(
-                label: String(localized: "Resident Memory"),
-                value: InspectorFormat.memoryBytes(stats.residentSize)
-            ),
-            .value(
-                label: String(localized: "Virtual Memory"),
-                value: InspectorFormat.memoryBytes(stats.virtualSize)
-            ),
-            .value(
-                label: String(localized: "Disk Reads"),
-                value: InspectorFormat.dataBytes(stats.diskBytesRead)
-            ),
-            .value(
-                label: String(localized: "Disk Writes"),
-                value: InspectorFormat.dataBytes(stats.diskBytesWritten)
-            ),
-        ]
-        if record.availability.contains(.network) {
-            rows.append(
-                .value(
-                    label: String(localized: "Downloaded"),
-                    value: InspectorFormat.dataBytes(record.networkBytesReceived)
-                )
-            )
-            rows.append(
-                .value(
-                    label: String(localized: "Uploaded"),
-                    value: InspectorFormat.dataBytes(record.networkBytesSent)
-                )
-            )
-        }
-        return Section(title: String(localized: "Resource Use"), rows: rows)
-    }
-
-    private func bundleSection(_ bundle: BundleMetadata) -> Section {
-        var rows: [Row] = [.value(label: String(localized: "Bundle ID"), value: bundle.identifier)]
-        if !bundle.displayName.isEmpty {
-            rows.append(.value(label: String(localized: "Display Name"), value: bundle.displayName))
-        }
-        if !bundle.version.isEmpty {
-            rows.append(.value(label: String(localized: "Version"), value: bundle.version))
-        }
-        if !bundle.minimumOSVersion.isEmpty {
-            rows.append(.value(label: String(localized: "Requires iOS"), value: bundle.minimumOSVersion))
-        }
-        if !bundle.SDKName.isEmpty {
-            rows.append(.value(label: String(localized: "SDK"), value: bundle.SDKName))
-        }
-        return Section(title: String(localized: "App Bundle"), rows: rows)
-    }
-
-    // MARK: Table view
-
-    override func numberOfSections(in tableView: UITableView) -> Int {
-        sections.count
-    }
-
-    override func tableView(_ tableView: UITableView, numberOfRowsInSection section: Int) -> Int {
-        sections[section].rows.count
-    }
-
-    override func tableView(_ tableView: UITableView, titleForHeaderInSection section: Int) -> String? {
-        sections[section].title
-    }
-
-    override func tableView(_ tableView: UITableView, titleForFooterInSection section: Int) -> String? {
-        sections[section].footer
-    }
+    override func numberOfSections(in tableView: UITableView) -> Int { sections.count }
+    override func tableView(_ tableView: UITableView, numberOfRowsInSection section: Int) -> Int { sections[section].rows.count }
+    override func tableView(_ tableView: UITableView, titleForHeaderInSection section: Int) -> String? { sections[section].title }
+    override func tableView(_ tableView: UITableView, titleForFooterInSection section: Int) -> String? { sections[section].footer }
 
     override func tableView(_ tableView: UITableView, cellForRowAt indexPath: IndexPath) -> UITableViewCell {
         let row = sections[indexPath.section].rows[indexPath.row]
-        let identifier: String
-        let style: UITableViewCell.CellStyle
-        switch row {
-        case .value: (identifier, style) = ("value", .value1)
-        case .link: (identifier, style) = ("link", .default)
-        case .text: (identifier, style) = ("text", .default)
+        let cell: UITableViewCell = switch row {
+        case .link: tableView.dequeueReusableCell(withIdentifier: "link", for: indexPath)
+        case .value: tableView.dequeueReusableCell(withIdentifier: "value") ?? UITableViewCell(style: .value1, reuseIdentifier: "value")
+        case .text: tableView.dequeueReusableCell(withIdentifier: "text") ?? UITableViewCell(style: .default, reuseIdentifier: "text")
         }
-        let cell = tableView.dequeueReusableCell(withIdentifier: identifier)
-            ?? UITableViewCell(style: style, reuseIdentifier: identifier)
         configure(cell, with: row)
         return cell
     }
 
     private func configure(_ cell: UITableViewCell, with row: Row) {
+        cell.isAccessibilityElement = true
         switch row {
         case .value(let label, let value):
             cell.selectionStyle = .none
@@ -284,22 +161,15 @@ final class ProcessDetailViewController: UITableViewController {
             cell.detailTextLabel?.text = value
             cell.detailTextLabel?.textColor = .secondaryLabel
             cell.detailTextLabel?.lineBreakMode = .byTruncatingMiddle
-            // Left untouched the two labels are read as separate fragments;
-            // naming the row and handing the reading over as the row's value
-            // makes it one announcement that says what the number is for.
-            cell.isAccessibilityElement = true
             cell.accessibilityLabel = label
             cell.accessibilityValue = value
-            // Touch and hold copies the row, and nothing on screen says so.
             cell.accessibilityHint = String(localized: "Touch and hold to copy")
-        case .link(let title, _, let count):
+        case .link(let kind, let count):
+            let title = kind.listSpec.title
             (cell as! DetailLinkCell).configure(title: title, count: count)
             cell.accessoryType = .disclosureIndicator
-            // The disclosure indicator is the only thing saying this row goes
-            // somewhere, and it is purely visual.
-            cell.isAccessibilityElement = true
             cell.accessibilityLabel = title
-            cell.accessibilityValue = count.map { String($0) }
+            cell.accessibilityValue = count.map(String.init)
             cell.accessibilityTraits = .button
         case .text(let text):
             cell.selectionStyle = .none
@@ -307,160 +177,86 @@ final class ProcessDetailViewController: UITableViewController {
             cell.textLabel?.numberOfLines = 0
             cell.textLabel?.font = .inspector(.footnote, design: .monospaced)
             cell.textLabel?.adjustsFontForContentSizeCategory = true
-            cell.isAccessibilityElement = true
             cell.accessibilityLabel = text
             cell.accessibilityHint = String(localized: "Touch and hold to copy")
         }
     }
 
     override func tableView(_ tableView: UITableView, didSelectRowAt indexPath: IndexPath) {
-        guard case .link(_, let kind, _) = sections[indexPath.section].rows[indexPath.row] else { return }
-        guard !isOpeningDetail else { return }
+        guard case .link(let kind, _) = sections[indexPath.section].rows[indexPath.row], !isOpeningDetail else { return }
         isOpeningDetail = true
-        // The row stays lit while the records are read, and the screen that
-        // opens already holds them: no empty table filling in behind a push.
         Task {
             let prepared = await model.prepare(kind, for: identity)
             isOpeningDetail = false
-            let list = ProcessDetailListViewController(
-                kind: kind,
-                identity: identity,
-                processName: row.displayName,
-                model: model,
-                prepared: prepared
+            navigationController?.pushViewController(
+                ProcessDetailListViewController(kind: kind, identity: identity, processName: row.displayName, model: model, prepared: prepared),
+                animated: true
             )
-            navigationController?.pushViewController(list, animated: true)
         }
     }
 
-    // Touch and hold copies a value — paths and bundle IDs are what people
-    // come here to take away.
-    override func tableView(
-        _ tableView: UITableView,
-        contextMenuConfigurationForRowAt indexPath: IndexPath,
-        point: CGPoint
-    ) -> UIContextMenuConfiguration? {
-        guard let text = sections[indexPath.section].rows[indexPath.row].copyableText else {
-            return nil
-        }
-        return .copy(text)
-    }
-
-    // MARK: Loading
-
-    @objc private func refreshPulled() {
-        Task {
-            await loadSummary()
-            refreshControl?.endRefreshing()
+    override func tableView(_ tableView: UITableView, contextMenuConfigurationForRowAt indexPath: IndexPath, point: CGPoint) -> UIContextMenuConfiguration? {
+        switch sections[indexPath.section].rows[indexPath.row] {
+        case .value(_, let text), .text(let text): .copy(text)
+        case .link: nil
         }
     }
 
     private func loadSummary() async {
-        let prepared = await model.prepare(.summary, for: identity)
-        summary = prepared.snapshot
-        summaryFailure = prepared.failure
+        (summary, summaryFailure) = await model.prepare(.summary, for: identity)
         render()
     }
 
-    // MARK: Options
-
-    private lazy var optionsItem = UIBarButtonItem(
-        menuTitle: String(localized: "More Options"),
-        symbolName: "ellipsis"
-    ) { [weak self] in
+    private lazy var optionsItem = UIBarButtonItem(menuTitle: String(localized: "More Options"), symbolName: "ellipsis") { [weak self] in
         InspectorMenu(sections: self?.optionSections() ?? [])
     }
 
-    // While an export runs the button gives way to a spinner, so a second
-    // export can't be started on top of the first.
     private func updateOptionsItem() {
-        if isExporting {
-            let spinner = UIActivityIndicatorView(style: .medium)
-            spinner.startAnimating()
-            // The spinner takes the only control in the bar with it, and a
-            // spinner is not an accessibility element on its own, so without
-            // this VoiceOver finds nothing there and never says the export
-            // is under way.
-            spinner.isAccessibilityElement = true
-            spinner.accessibilityLabel = String(localized: "Exporting…")
-            navigationItem.rightBarButtonItem = UIBarButtonItem(customView: spinner).preferringVerticalBar()
-        } else {
+        guard isExporting else {
             navigationItem.rightBarButtonItem = optionsItem
+            return
         }
+        let spinner = UIActivityIndicatorView(style: .medium)
+        spinner.startAnimating()
+        spinner.isAccessibilityElement = true
+        spinner.accessibilityLabel = String(localized: "Exporting…")
+        navigationItem.rightBarButtonItem = UIBarButtonItem(customView: spinner).preferringVerticalBar()
     }
 
     private func optionSections() -> [[InspectorMenuItem]] {
-        var result = [[
-            InspectorMenuItem(
-                title: String(localized: "Export as Property List"),
-                symbolName: "square.and.arrow.up"
-            ) { [weak self] in
-                Task { await self?.exportDetails() }
-            },
-        ]]
+        var result = [[InspectorMenuItem(title: String(localized: "Export as Property List"), symbolName: "square.and.arrow.up") { [weak self] in
+            Task { await self?.exportDetails() }
+        }]]
         if record.pid > 1 && !hasExited {
             result.append([
-                InspectorMenuItem(
-                    title: String(localized: "Ask It to Quit"),
-                    symbolName: "stop.circle",
-                    isDestructive: true,
-                    isDisabled: isSendingSignal
-                ) { [weak self] in self?.confirm(.terminate) },
-                InspectorMenuItem(
-                    title: String(localized: "Force Quit"),
-                    symbolName: "xmark.octagon",
-                    isDestructive: true,
-                    isDisabled: isSendingSignal
-                ) { [weak self] in self?.confirm(.forceKill) },
+                InspectorMenuItem(title: String(localized: "Ask It to Quit"), symbolName: "stop.circle", isDestructive: true, isDisabled: isSendingSignal) { [weak self] in self?.confirm(.terminate) },
+                InspectorMenuItem(title: String(localized: "Force Quit"), symbolName: "xmark.octagon", isDestructive: true, isDisabled: isSendingSignal) { [weak self] in self?.confirm(.forceKill) },
             ])
         }
         return result
     }
 
-    // Gathers every collector, not just what's on screen: the file is meant to
-    // be read back later, when the process may well be gone.
     private func exportDetails() async {
         isExporting = true
-        let document = await ProcessExport.document(for: identity, using: model)
-        // The menu is back in the bar before the share sheet points at it.
-        isExporting = false
         do {
-            let url = try ProcessExport.write(
-                document,
-                named: "\(row.displayName)-\(record.pid)"
-            )
+            let url = try await ProcessExport.export(for: identity, named: "\(row.displayName)-\(record.pid)", using: model)
+            isExporting = false
             let share = UIActivityViewController(activityItems: [url], applicationActivities: nil)
-            // The plist lives in a temporary directory only until the share
-            // sheet is done with it; nothing is left lying around afterwards.
             share.completionWithItemsHandler = { _, _, _, _ in ProcessExport.removeExports() }
             share.popoverPresentationController?.barButtonItem = optionsItem
             present(share, animated: true)
         } catch {
-            presentFailure(
-                title: String(localized: "Couldn’t Export the Details"),
-                message: error.localizedDescription
-            )
+            isExporting = false
+            presentFailure(title: String(localized: "Couldn’t Export the Details"), message: error.localizedDescription)
         }
     }
 
-    // MARK: Signals
-
     private func confirm(_ signal: InspectorSignal) {
-        let sheet = UIAlertController(
-            title: String(localized: "Stop \(row.displayName)?"),
-            message: signal == .forceKill
-                ? String(localized: "This ends the process immediately. Unsaved work can be lost.")
-                : String(localized: "This asks the process to shut down on its own."),
-            preferredStyle: .actionSheet
-        )
-        sheet.addAction(UIAlertAction(
-            title: signal == .forceKill
-                ? String(localized: "Force Quit (SIGKILL)")
-                : String(localized: "Ask It to Quit (SIGTERM)"),
-            style: .destructive
-        ) { [weak self] _ in
-            Task { await self?.send(signal) }
-        })
+        let kill = signal == .forceKill
+        let msg = kill ? String(localized: "This ends the process immediately. Unsaved work can be lost.") : String(localized: "This asks the process to shut down on its own.")
+        let action = kill ? String(localized: "Force Quit (SIGKILL)") : String(localized: "Ask It to Quit (SIGTERM)")
+        let sheet = UIAlertController(title: String(localized: "Stop \(row.displayName)?"), message: msg, preferredStyle: .actionSheet)
+        sheet.addAction(UIAlertAction(title: action, style: .destructive) { [weak self] _ in Task { await self?.send(signal) } })
         sheet.addAction(UIAlertAction(title: String(systemLocalized: "Cancel"), style: .cancel))
         sheet.popoverPresentationController?.barButtonItem = optionsItem
         present(sheet, animated: true)
@@ -473,47 +269,29 @@ final class ProcessDetailViewController: UITableViewController {
             try await model.sendSignal(signal, to: identity)
             (splitViewController as? InspectorSplitViewController)?.closeDetail()
         } catch {
-            presentFailure(
-                title: String(localized: "Couldn’t Send the Signal"),
-                message: InspectorErrorText.describe(error)
-            )
+            presentFailure(title: String(localized: "Couldn’t Send the Signal"), message: InspectorErrorText.describe(error))
         }
     }
 }
 
 private final class DetailLinkCell: UITableViewCell {
     private let titleLabel = UILabel()
-    private let countLabel = UILabel()
-    // The count arrives after the cell is on screen (Mach ports only come with
-    // the summary), so the capsule's height is not final when the cell lays
-    // out: it must round itself, not be rounded by the cell.
-    private let countCapsule = CountCapsuleView()
+    private let countLabel = CapsuleLabel()
 
     override init(style: UITableViewCell.CellStyle, reuseIdentifier: String?) {
         super.init(style: style, reuseIdentifier: reuseIdentifier)
         titleLabel.font = .preferredFont(forTextStyle: .body)
         titleLabel.numberOfLines = 0
-        countLabel.font = UIFontMetrics(forTextStyle: .footnote).scaledFont(
-            for: .monospacedDigitSystemFont(ofSize: 13, weight: .semibold)
-        )
+        titleLabel.adjustsFontForContentSizeCategory = true
+        countLabel.font = .inspector(.footnote, weight: .semibold, design: .monospacedDigit)
         countLabel.textColor = .secondaryLabel
+        countLabel.backgroundColor = .tertiarySystemFill
         countLabel.textAlignment = .center
+        countLabel.clipsToBounds = true
+        countLabel.adjustsFontForContentSizeCategory = true
         countLabel.setContentHuggingPriority(.defaultHigh, for: .horizontal)
         countLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
-        for label in [titleLabel, countLabel] {
-            label.adjustsFontForContentSizeCategory = true
-        }
-        countCapsule.backgroundColor = .tertiarySystemFill
-        countLabel.translatesAutoresizingMaskIntoConstraints = false
-        countCapsule.addSubview(countLabel)
-        NSLayoutConstraint.activate([
-            countLabel.topAnchor.constraint(equalTo: countCapsule.topAnchor, constant: 2),
-            countLabel.bottomAnchor.constraint(equalTo: countCapsule.bottomAnchor, constant: -2),
-            countLabel.leadingAnchor.constraint(equalTo: countCapsule.leadingAnchor, constant: 8),
-            countLabel.trailingAnchor.constraint(equalTo: countCapsule.trailingAnchor, constant: -8),
-            countLabel.widthAnchor.constraint(greaterThanOrEqualToConstant: 12),
-        ])
-        let content = UIStackView(arrangedSubviews: [titleLabel, countCapsule])
+        let content = UIStackView(arrangedSubviews: [titleLabel, countLabel])
         content.alignment = .center
         content.spacing = 10
         content.translatesAutoresizingMaskIntoConstraints = false
@@ -527,37 +305,44 @@ private final class DetailLinkCell: UITableViewCell {
     }
 
     @available(*, unavailable)
-    required init?(coder: NSCoder) {
-        fatalError("init(coder:) is not supported")
-    }
+    required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
 
     func configure(title: String, count: Int?) {
         titleLabel.text = title
-        countLabel.text = count.map {
-            NumberFormatter.localizedString(from: NSNumber(value: $0), number: .decimal)
-        }
-        countCapsule.isHidden = count == nil
+        countLabel.text = count.map { NumberFormatter.localizedString(from: NSNumber(value: $0), number: .decimal) }
+        countLabel.isHidden = count == nil
     }
 }
 
-private final class CountCapsuleView: UIView {
+private final class CapsuleLabel: UILabel {
+    override var intrinsicContentSize: CGSize {
+        let s = super.intrinsicContentSize
+        return CGSize(width: max(s.width, 12) + 16, height: s.height + 4)
+    }
+
     override func layoutSubviews() {
         super.layoutSubviews()
         layer.cornerRadius = bounds.height / 2
     }
 }
 
+extension UITableViewController {
+    func installRefresh(_ action: @escaping @MainActor () async -> Void) {
+        let refresh = UIRefreshControl()
+        refresh.addAction(UIAction { [weak refresh] _ in
+            Task {
+                await action()
+                refresh?.endRefreshing()
+            }
+        }, for: .valueChanged)
+        refreshControl = refresh
+    }
+}
+
 extension UIContextMenuConfiguration {
     static func copy(_ text: String) -> UIContextMenuConfiguration {
-        UIContextMenuConfiguration(identifier: nil, previewProvider: nil) { _ in
-            UIMenu(title: "", children: [
-                UIAction(
-                    title: String(localized: "Copy"),
-                    image: UIImage(systemName: "doc.on.doc")
-                ) { _ in
-                    UIPasteboard.general.string = text
-                },
-            ])
+        .init(identifier: nil, previewProvider: nil) { _ in
+            UIMenu(children: [UIAction(title: String(localized: "Copy"), image: UIImage(systemName: "doc.on.doc")) { _ in UIPasteboard.general.string = text }])
         }
     }
 }

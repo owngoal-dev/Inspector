@@ -7,23 +7,12 @@ struct ProcessRow: Identifiable, Equatable {
 
     var id: ProcessIdentity { record.identity }
     var displayName: String { record.name.isEmpty ? "pid \(record.pid)" : record.name }
-    var isApp: Bool {
-        ApplicationBundleLocator.hostApplicationPath(for: record.executablePath) != nil
-    }
+    var isApp: Bool { ApplicationIconProvider.hostApplicationPath(for: record.executablePath) != nil }
 }
 
-enum ProcessSortOrder: String, CaseIterable, Identifiable {
-    case cpu = "CPU"
-    case memory = "Memory"
-    case threads = "Threads"
-    case pid = "PID"
-    case name = "Name"
-    case user = "User"
+enum ProcessSortOrder: String, CaseIterable {
+    case cpu = "CPU", memory = "Memory", threads = "Threads", pid = "PID", name = "Name", user = "User"
 
-    var id: Self { self }
-
-    // rawValue is the @AppStorage key, so it stays fixed; the label is what
-    // the menu shows and is translated.
     var label: String {
         switch self {
         case .cpu: String(localized: "CPU Usage")
@@ -35,53 +24,26 @@ enum ProcessSortOrder: String, CaseIterable, Identifiable {
         }
     }
 
-    // Total order with pid as the final tiebreaker: Swift's sort is not
-    // stable, so without it equal-keyed rows (idle processes, same-named
-    // helpers) shuffle randomly on every resort.
     func areInOrder(_ lhs: ProcessRow, _ rhs: ProcessRow) -> Bool {
         switch self {
-        case .cpu:
-            if lhs.cpuFraction != rhs.cpuFraction {
-                return lhs.cpuFraction > rhs.cpuFraction
-            }
-            if lhs.record.physicalFootprint != rhs.record.physicalFootprint {
-                return lhs.record.physicalFootprint > rhs.record.physicalFootprint
-            }
-            return lhs.record.pid < rhs.record.pid
-        case .memory:
-            if lhs.record.physicalFootprint != rhs.record.physicalFootprint {
-                return lhs.record.physicalFootprint > rhs.record.physicalFootprint
-            }
-            return lhs.record.pid < rhs.record.pid
-        case .pid:
-            return lhs.record.pid < rhs.record.pid
+        case .cpu where lhs.cpuFraction != rhs.cpuFraction: return lhs.cpuFraction > rhs.cpuFraction
+        case .cpu where lhs.record.physicalFootprint != rhs.record.physicalFootprint,
+             .memory where lhs.record.physicalFootprint != rhs.record.physicalFootprint:
+            return lhs.record.physicalFootprint > rhs.record.physicalFootprint
+        case .threads where lhs.record.threadCount != rhs.record.threadCount:
+            return lhs.record.threadCount > rhs.record.threadCount
         case .name, .user:
-            let lhsName = self == .user ? InspectorFormat.userName(lhs.record.userID) : lhs.record.name
-            let rhsName = self == .user ? InspectorFormat.userName(rhs.record.userID) : rhs.record.name
-            switch lhsName.localizedCaseInsensitiveCompare(rhsName) {
-            case .orderedAscending: return true
-            case .orderedDescending: return false
-            case .orderedSame: return lhs.record.pid < rhs.record.pid
-            }
-        case .threads:
-            if lhs.record.threadCount != rhs.record.threadCount {
-                return lhs.record.threadCount > rhs.record.threadCount
-            }
-            return lhs.record.pid < rhs.record.pid
+            let a = self == .user ? InspectorFormat.userName(lhs.record.userID) : lhs.record.name
+            let b = self == .user ? InspectorFormat.userName(rhs.record.userID) : rhs.record.name
+            let cmp = a.localizedCaseInsensitiveCompare(b)
+            return cmp == .orderedSame ? lhs.record.pid < rhs.record.pid : cmp == .orderedAscending
+        default: return lhs.record.pid < rhs.record.pid
         }
     }
 }
 
-enum ProcessScopeFilter: String, CaseIterable, Identifiable {
-    case all
-    case root
-    case mobile
-    case apps
-
-    var id: Self { self }
-
-    private static let rootUserID = UserAccountResolver.shared.id(for: "root")
-    private static let mobileUserID = UserAccountResolver.shared.id(for: "mobile")
+enum ProcessScopeFilter: String, CaseIterable {
+    case all, root, mobile, apps
 
     var label: String {
         switch self {
@@ -95,206 +57,88 @@ enum ProcessScopeFilter: String, CaseIterable, Identifiable {
     func matches(_ row: ProcessRow) -> Bool {
         switch self {
         case .all: true
-        case .root:
-            Self.rootUserID.map { row.record.userID == $0 } ?? false
-        case .mobile:
-            Self.mobileUserID.map { row.record.userID == $0 } ?? false
+        case .root: UserAccountResolver.shared.id(for: "root") == row.record.userID
+        case .mobile: UserAccountResolver.shared.id(for: "mobile") == row.record.userID
         case .apps: row.isApp
         }
     }
 }
 
-// Every sample walks the whole process table in the daemon and redraws the
-// list here. The default of five seconds keeps both quiet enough to leave
-// running; the shorter paces are for watching something change. CPU use is
-// measured over the time that actually passed between two samples, so every
-// pace reads correctly.
-enum ProcessRefreshInterval: Int, CaseIterable, Identifiable {
-    case oneSecond = 1
-    case twoSeconds = 2
-    case fiveSeconds = 5
-    case tenSeconds = 10
+enum ProcessRefreshInterval: Int, CaseIterable {
+    case oneSecond = 1, twoSeconds = 2, fiveSeconds = 5, tenSeconds = 10
 
-    var id: Self { self }
-
-    // rawValue, in whole seconds, is what the preference stores.
     var seconds: TimeInterval { TimeInterval(rawValue) }
-
     var label: String { String(localized: "\(rawValue) seconds") }
 }
 
-// Everything derived from a sample is computed off the main actor (in the
-// serial operation chain) so the main thread only assigns stored properties.
-struct PreparedSample: Sendable {
-    let rows: [ProcessRow]
+private struct PreparedSample: Sendable {
+    let rows, visibleRows: [ProcessRow]
     let rowsByIdentity: [ProcessIdentity: ProcessRow]
-    let visibleRows: [ProcessRow]
     let totalCPUFraction: Double
-    let system: SystemRecord
-    let uptimeNanoseconds: UInt64
-    let machTimebaseNumerator: UInt32
-    let machTimebaseDenominator: UInt32
+    let snapshot: ProcessSnapshot
 
-    init(
-        update: ProcessSnapshotUpdate,
-        scope: ProcessScopeFilter,
-        order: ProcessSortOrder,
-        query: String
-    ) {
-        let cpuByIdentity = Dictionary(
-            update.intervals.map { ($0.process.identity, $0.cpuCoreFraction) },
-            uniquingKeysWith: { first, _ in first }
+    static func sample(from session: ProcessDataSession, scope: ProcessScopeFilter, order: ProcessSortOrder, query: String) async throws -> Self {
+        let update = try await session.sample(collectors: [.taskCounters, .executablePaths])
+        let cpu = Dictionary(update.intervals.map { ($0.process.identity, $0.cpuCoreFraction) }, uniquingKeysWith: { a, _ in a })
+        let rows = update.snapshot.processes.map { ProcessRow(record: $0, cpuFraction: cpu[$0.identity] ?? 0) }
+        return Self(
+            rows: rows,
+            visibleRows: ProcessListModel.visibleRows(in: rows, scope: scope, order: order, query: query),
+            rowsByIdentity: Dictionary(rows.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a }),
+            totalCPUFraction: update.intervals.reduce(0) { $0 + $1.cpuCoreFraction },
+            snapshot: update.snapshot
         )
-        rows = update.snapshot.processes.map {
-            ProcessRow(record: $0, cpuFraction: cpuByIdentity[$0.identity] ?? 0)
-        }
-        rowsByIdentity = Dictionary(
-            rows.map { ($0.id, $0) },
-            uniquingKeysWith: { first, _ in first }
-        )
-        visibleRows = ProcessListModel.visibleRows(in: rows, scope: scope, order: order, query: query)
-        totalCPUFraction = update.intervals.reduce(0) { $0 + $1.cpuCoreFraction }
-        system = update.snapshot.system
-        uptimeNanoseconds = update.snapshot.sampleUptimeNanoseconds
-        machTimebaseNumerator = update.snapshot.machTimebaseNumerator
-        machTimebaseDenominator = update.snapshot.machTimebaseDenominator
     }
 }
 
 @MainActor
 final class ProcessListModel {
-    enum Phase: Equatable {
-        case idle
-        case connecting
-        case active
-        case failed(String)
-    }
+    enum Phase: Equatable { case idle, connecting, active, failed(String) }
 
-    // One aggregate value keeps a sample atomic for the screens observing it:
-    // every field of a sample lands in a single `changes` event, so the
-    // 400-row list redraws once per sample, not once per field.
-    private struct ViewState {
-        var phase: Phase = .idle
-        var rows: [ProcessRow] = []
-        var rowsByIdentity: [ProcessIdentity: ProcessRow] = [:]
-        var visibleRows: [ProcessRow] = []
-        var system = SystemRecord()
-        var totalCPUFraction: Double = 0
-        var uptimeNanoseconds: UInt64 = 0
-        var machTimebaseNumerator: UInt32 = 1
-        var machTimebaseDenominator: UInt32 = 1
-        var sortOrder: ProcessSortOrder
-        var scopeFilter: ProcessScopeFilter
-        var refreshInterval: ProcessRefreshInterval
-        var searchText = ""
-        var isPaused = false
-    }
-
-    private static let firstSampleDelay: TimeInterval = 1
-
-    private static let sortOrderKey = "processList.sortOrder"
-    private static let scopeFilterKey = "processList.scopeFilter"
-    private static let refreshIntervalKey = "processList.refreshInterval"
-
-    private var viewState: ViewState {
-        didSet { changes.send() }
-    }
-    private let defaults: UserDefaults
-
-    /// Fires on the main actor after every state change.
     let changes = PassthroughSubject<Void, Never>()
+    private(set) var phase: Phase = .idle { didSet { changes.send() } }
+    private(set) var rows: [ProcessRow] = [], visibleRows: [ProcessRow] = []
+    private(set) var totalCPUFraction: Double = 0
+    var system: SystemRecord { snapshot?.system ?? SystemRecord() }
+    var uptimeNanoseconds: UInt64 { snapshot?.sampleUptimeNanoseconds ?? 0 }
+    var machTimebaseNumerator: UInt32 { snapshot?.machTimebaseNumerator ?? 1 }
+    var machTimebaseDenominator: UInt32 { snapshot?.machTimebaseDenominator ?? 1 }
 
-    private(set) var phase: Phase {
-        get { viewState.phase }
-        set { viewState.phase = newValue }
-    }
-    var rows: [ProcessRow] { viewState.rows }
-    // Filtering and sorting happen once per sample or query change, never in a
-    // cell — rows are redrawn on every sample and must stay O(visible rows).
-    var visibleRows: [ProcessRow] { viewState.visibleRows }
-    var system: SystemRecord { viewState.system }
-    var totalCPUFraction: Double { viewState.totalCPUFraction }
-    var uptimeNanoseconds: UInt64 { viewState.uptimeNanoseconds }
-    var machTimebaseNumerator: UInt32 { viewState.machTimebaseNumerator }
-    var machTimebaseDenominator: UInt32 { viewState.machTimebaseDenominator }
-
-    var sortOrder: ProcessSortOrder {
-        get { viewState.sortOrder }
-        set {
-            guard newValue != viewState.sortOrder else { return }
-            defaults.set(newValue.rawValue, forKey: Self.sortOrderKey)
-            rebuildVisibleRows { $0.sortOrder = newValue }
-        }
-    }
-    var scopeFilter: ProcessScopeFilter {
-        get { viewState.scopeFilter }
-        set {
-            guard newValue != viewState.scopeFilter else { return }
-            defaults.set(newValue.rawValue, forKey: Self.scopeFilterKey)
-            rebuildVisibleRows { $0.scopeFilter = newValue }
-        }
-    }
-    // A new pace ends the wait under way, so the next sample comes at once
-    // and the new pace counts from there instead of from the old deadline.
+    var sortOrder: ProcessSortOrder { didSet { updatePref(sortOrder, oldValue, "processList.sortOrder") } }
+    var scopeFilter: ProcessScopeFilter { didSet { updatePref(scopeFilter, oldValue, "processList.scopeFilter") } }
     var refreshInterval: ProcessRefreshInterval {
-        get { viewState.refreshInterval }
-        set {
-            guard newValue != viewState.refreshInterval else { return }
-            defaults.set(newValue.rawValue, forKey: Self.refreshIntervalKey)
-            viewState.refreshInterval = newValue
-            pendingWait?.finish()
+        didSet {
+            guard refreshInterval != oldValue else { return }
+            defaults.set(refreshInterval.rawValue, forKey: "processList.refreshInterval")
+            changes.send()
+            sleepTask?.cancel()
         }
     }
-    var searchText: String {
-        get { viewState.searchText }
-        set {
-            guard newValue != viewState.searchText else { return }
-            rebuildVisibleRows { $0.searchText = newValue }
-        }
-    }
-    // Pausing keeps the last snapshot on screen and closes this client's XPC
-    // session. Returning to live mode creates a fresh foreground session.
-    var isPaused: Bool {
-        get { viewState.isPaused }
-        set {
-            guard newValue != viewState.isPaused else { return }
-            var next = viewState
-            next.isPaused = newValue
-            viewState = next
-            if newValue {
-                samplingTask?.cancel()
-            } else {
-                ensureSampling()
-            }
+    var searchText = "" { didSet { if searchText != oldValue { rebuildVisibleRows() } } }
+    var isPaused = false {
+        didSet {
+            guard isPaused != oldValue else { return }
+            changes.send()
+            if isPaused { samplingTask?.cancel() } else { ensureSampling() }
         }
     }
 
+    private let defaults: UserDefaults
     private let session = ProcessDataSession()
+    private var snapshot: ProcessSnapshot?
+    private var rowsByIdentity: [ProcessIdentity: ProcessRow] = [:]
     private var shouldRun = false
-    private var samplingTask: Task<Void, Never>?
-    private var pendingWait: SampleWait?
+    private var samplingTask, sleepTask: Task<Void, Never>?
     private var operationChain: Task<Void, Never> = Task {}
 
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
-        let sortOrder = defaults.string(forKey: Self.sortOrderKey)
-            .flatMap(ProcessSortOrder.init(rawValue:)) ?? .cpu
-        let scopeFilter = defaults.string(forKey: Self.scopeFilterKey)
-            .flatMap(ProcessScopeFilter.init(rawValue:)) ?? .all
-        // A missing preference reads as 0, which is no interval.
-        let refreshInterval = ProcessRefreshInterval(
-            rawValue: defaults.integer(forKey: Self.refreshIntervalKey)
-        ) ?? .fiveSeconds
-        viewState = ViewState(
-            sortOrder: sortOrder,
-            scopeFilter: scopeFilter,
-            refreshInterval: refreshInterval
-        )
+        sortOrder = defaults.string(forKey: "processList.sortOrder").flatMap(ProcessSortOrder.init(rawValue:)) ?? .cpu
+        scopeFilter = defaults.string(forKey: "processList.scopeFilter").flatMap(ProcessScopeFilter.init(rawValue:)) ?? .all
+        refreshInterval = ProcessRefreshInterval(rawValue: defaults.integer(forKey: "processList.refreshInterval")) ?? .fiveSeconds
     }
 
-    func row(for identity: ProcessIdentity) -> ProcessRow? {
-        viewState.rowsByIdentity[identity]
-    }
+    func row(for identity: ProcessIdentity) -> ProcessRow? { rowsByIdentity[identity] }
 
     func start() {
         shouldRun = true
@@ -306,55 +150,42 @@ final class ProcessListModel {
         samplingTask?.cancel()
     }
 
-    func details(
-        _ kind: ProcessDetailKind,
-        for identity: ProcessIdentity
-    ) async throws -> ProcessDetailSnapshot {
-        let closesAfterOperation = !shouldRun || isPaused
-        return try await enqueue { [session] in
-            try await session.activateIfNeeded()
-            do {
-                let details = try await session.details(kind, for: identity)
-                if closesAfterOperation { await session.deactivate() }
-                return details
-            } catch {
-                if closesAfterOperation { await session.deactivate() }
-                throw error
-            }
-        }
+    func details(_ kind: ProcessDetailKind, for identity: ProcessIdentity) async throws -> ProcessDetailSnapshot {
+        try await withSession { try await $0.details(kind, for: identity) }
     }
 
     func sendSignal(_ signal: InspectorSignal, to identity: ProcessIdentity) async throws {
-        let closesAfterOperation = !shouldRun || isPaused
-        let scope = scopeFilter
-        let order = sortOrder
-        let query = searchText
-        let prepared = try await enqueue { [session] in
-            try await session.activateIfNeeded()
-            do {
-                let ticket = try await session.prepareSignal(signal, for: identity)
-                try await session.commitSignal(ticket: ticket)
-                // The daemon has acknowledged the signal. Refresh once even
-                // when live updates are paused, before closing the connection.
-                // A failed refresh must not report an already-sent signal as failed.
-                let update = try? await session.sample(collectors: [.taskCounters, .executablePaths])
-                let prepared = update.map {
-                    PreparedSample(update: $0, scope: scope, order: order, query: query)
-                }
-                if closesAfterOperation { await session.deactivate() }
-                return prepared
-            } catch {
-                if closesAfterOperation { await session.deactivate() }
-                throw error
-            }
+        let (scope, order, query) = (scopeFilter, sortOrder, searchText)
+        let prepared = try await withSession { session -> PreparedSample? in
+            try await session.commitSignal(ticket: try await session.prepareSignal(signal, for: identity))
+            return try? await PreparedSample.sample(from: session, scope: scope, order: order, query: query)
         }
         if let prepared { apply(prepared) }
     }
 
+    private func updatePref<T: RawRepresentable & Equatable>(_ value: T, _ old: T, _ key: String) {
+        guard value != old else { return }
+        defaults.set(value.rawValue, forKey: key)
+        rebuildVisibleRows()
+    }
+
+    private func withSession<T: Sendable>(_ body: @escaping @Sendable (ProcessDataSession) async throws -> T) async throws -> T {
+        let close = !shouldRun || isPaused
+        return try await enqueue { [session] in
+            try await session.activateIfNeeded()
+            do {
+                let value = try await body(session)
+                if close { await session.deactivate() }
+                return value
+            } catch {
+                if close { await session.deactivate() }
+                throw error
+            }
+        }
+    }
+
     private func ensureSampling() {
         guard shouldRun, !isPaused, samplingTask == nil else { return }
-        // Sampling is background UI work. Keeping it below user-initiated
-        // scrolling lets the main actor service gestures and layout first.
         samplingTask = Task(priority: .utility) { await runSampling() }
     }
 
@@ -363,31 +194,21 @@ final class ProcessListModel {
         do {
             try await enqueue { [session] in try await session.activate() }
             phase = .active
-            var isFirstSample = true
+            var isFirst = true
             while !Task.isCancelled {
-                let scope = scopeFilter
-                let order = sortOrder
-                let query = searchText
+                let (scope, order, query) = (scopeFilter, sortOrder, searchText)
                 let prepared = try await enqueue { [session] in
-                    // Executable paths ride along with every sample: the Apps
-                    // filter and row subtitles need them, and .standard omits them.
-                    let update = try await session.sample(
-                        collectors: [.taskCounters, .executablePaths]
-                    )
-                    return PreparedSample(update: update, scope: scope, order: order, query: query)
+                    try await PreparedSample.sample(from: session, scope: scope, order: order, query: query)
                 }
                 guard !Task.isCancelled else { break }
                 apply(prepared)
-                // CPU use is the growth between two samples, so the first
-                // one has none to show; the second follows quickly to fill
-                // it in, and the steady pace starts from there.
-                await wait(seconds: isFirstSample ? Self.firstSampleDelay : refreshInterval.seconds)
-                isFirstSample = false
+                await wait(seconds: isFirst ? 1 : refreshInterval.seconds)
+                isFirst = false
             }
         } catch {
             if !Task.isCancelled {
                 shouldRun = false
-                clearRows()
+                (rows, rowsByIdentity, visibleRows, totalCPUFraction) = ([], [:], [], 0)
                 phase = .failed(InspectorErrorText.describe(error))
             }
         }
@@ -397,80 +218,33 @@ final class ProcessListModel {
         ensureSampling()
     }
 
-    // Task.sleep resumes independently of the main RunLoop mode, which lets a
-    // sample redraw every visible row while UIScrollView is tracking a
-    // gesture. A default-mode timer is deferred during UI tracking and resumes
-    // sampling after scrolling yields the RunLoop back to normal UI work.
-    // Cancelling ends the wait at once, so pausing and resuming doesn't sit
-    // out the rest of the gap.
     private func wait(seconds: TimeInterval) async {
-        let wait = SampleWait()
-        pendingWait = wait
-        defer { if pendingWait === wait { pendingWait = nil } }
-        await withTaskCancellationHandler {
-            await withCheckedContinuation { wait.start(seconds: seconds, continuation: $0) }
-        } onCancel: {
-            Task { @MainActor in wait.finish() }
-        }
+        let sleep = Task { _ = try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000)) }
+        sleepTask = sleep
+        await withTaskCancellationHandler { await sleep.value } onCancel: { sleep.cancel() }
+        if sleepTask == sleep { sleepTask = nil }
     }
 
     private func apply(_ prepared: PreparedSample) {
-        var next = viewState
-        next.rows = prepared.rows
-        next.rowsByIdentity = prepared.rowsByIdentity
-        next.visibleRows = prepared.visibleRows
-        next.totalCPUFraction = prepared.totalCPUFraction
-        next.system = prepared.system
-        next.uptimeNanoseconds = prepared.uptimeNanoseconds
-        next.machTimebaseNumerator = prepared.machTimebaseNumerator
-        next.machTimebaseDenominator = prepared.machTimebaseDenominator
-        viewState = next
-    }
-
-    private func clearRows() {
-        var next = viewState
-        next.rows = []
-        next.rowsByIdentity = [:]
-        next.visibleRows = []
-        next.totalCPUFraction = 0
-        viewState = next
-    }
-
-    // Interactive changes (search, sort, filter) rebuild on the main actor from
-    // the current rows, without waiting for the next sample.
-    private func rebuildVisibleRows(_ update: (inout ViewState) -> Void) {
-        var next = viewState
-        update(&next)
-        next.visibleRows = Self.visibleRows(
-            in: next.rows,
-            scope: next.scopeFilter,
-            order: next.sortOrder,
-            query: next.searchText
+        (rows, rowsByIdentity, visibleRows, totalCPUFraction, snapshot) = (
+            prepared.rows, prepared.rowsByIdentity, prepared.visibleRows, prepared.totalCPUFraction, prepared.snapshot
         )
-        viewState = next
+        changes.send()
     }
 
-    nonisolated static func visibleRows(
-        in rows: [ProcessRow],
-        scope: ProcessScopeFilter,
-        order: ProcessSortOrder,
-        query: String
-    ) -> [ProcessRow] {
-        let query = query.trimmingCharacters(in: .whitespaces)
-        let pidQuery = Int32(query)
-        var result = rows.filter { row in
-            scope.matches(row)
-                && (query.isEmpty
-                    || row.record.name.localizedCaseInsensitiveContains(query)
-                    || row.record.pid == pidQuery)
-        }
-        result.sort(by: order.areInOrder)
-        return result
+    private func rebuildVisibleRows() {
+        visibleRows = Self.visibleRows(in: rows, scope: scopeFilter, order: sortOrder, query: searchText)
+        changes.send()
     }
 
-    private func enqueue<T: Sendable>(
-        _ body: @escaping @Sendable () async throws -> T
-    ) async throws -> T {
+    nonisolated static func visibleRows(in rows: [ProcessRow], scope: ProcessScopeFilter, order: ProcessSortOrder, query: String) -> [ProcessRow] {
+        let query = query.trimmingCharacters(in: .whitespaces), pidQuery = Int32(query)
+        return rows.filter {
+            scope.matches($0) && (query.isEmpty || $0.record.name.localizedCaseInsensitiveContains(query) || $0.record.pid == pidQuery)
+        }.sorted(by: order.areInOrder)
+    }
+
+    private func enqueue<T: Sendable>(_ body: @escaping @Sendable () async throws -> T) async throws -> T {
         let previous = operationChain
         let task = Task { () throws -> T in
             await previous.value
@@ -478,38 +252,5 @@ final class ProcessListModel {
         }
         operationChain = Task { _ = try? await task.value }
         return try await task.value
-    }
-}
-
-// One wait between samples: a default-mode timer that a cancelled task can cut
-// short. Whichever of the timer and the cancellation comes first resumes the
-// continuation; the other finds nothing left to do.
-@MainActor
-private final class SampleWait {
-    private var timer: Timer?
-    private var continuation: CheckedContinuation<Void, Never>?
-    private var isFinished = false
-
-    func start(seconds: TimeInterval, continuation: CheckedContinuation<Void, Never>) {
-        guard !isFinished else {
-            continuation.resume()
-            return
-        }
-        self.continuation = continuation
-        let timer = Timer(timeInterval: seconds, repeats: false) { [weak self] _ in
-            guard let wait = self else { return }
-            Task { @MainActor in wait.finish() }
-        }
-        timer.tolerance = seconds / 10
-        RunLoop.main.add(timer, forMode: .default)
-        self.timer = timer
-    }
-
-    func finish() {
-        isFinished = true
-        timer?.invalidate()
-        timer = nil
-        continuation?.resume()
-        continuation = nil
     }
 }

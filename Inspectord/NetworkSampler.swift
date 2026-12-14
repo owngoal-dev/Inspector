@@ -3,56 +3,22 @@ import Dispatch
 import Foundation
 
 struct NetworkUsage {
-    var bytesReceived: UInt64 = 0
-    var bytesSent: UInt64 = 0
-    var packetsReceived: UInt64 = 0
-    var packetsSent: UInt64 = 0
+    var bytesReceived: UInt64 = 0, bytesSent: UInt64 = 0, packetsReceived: UInt64 = 0, packetsSent: UInt64 = 0
 
     mutating func add(_ other: NetworkUsage) {
-        bytesReceived = saturatedAdd(bytesReceived, other.bytesReceived)
-        bytesSent = saturatedAdd(bytesSent, other.bytesSent)
-        packetsReceived = saturatedAdd(packetsReceived, other.packetsReceived)
-        packetsSent = saturatedAdd(packetsSent, other.packetsSent)
-    }
-
-    private func saturatedAdd(_ lhs: UInt64, _ rhs: UInt64) -> UInt64 {
-        let (value, overflow) = lhs.addingReportingOverflow(rhs)
-        return overflow ? UInt64.max : value
+        bytesReceived = bytesReceived.saturatingAdd(other.bytesReceived)
+        bytesSent = bytesSent.saturatingAdd(other.bytesSent)
+        packetsReceived = packetsReceived.saturatingAdd(other.packetsReceived)
+        packetsSent = packetsSent.saturatingAdd(other.packetsSent)
     }
 }
 
 final class NetworkSampler {
-    private struct Source {
-        var pid: Int32?
-        var usage = NetworkUsage()
-    }
-
-    private static let controlName = "com.apple.network.statistics"
-    private static let controlInfoRequest = UInt(0xC0644E03)
-    private static let protocolControl: Int32 = 2
-    private static let systemControlAddress: UInt16 = 2
-    private static let providers: [UInt32] = [2, 3, 4, 5]
-    private static let tcpProviders: Set<UInt32> = [2, 3]
-    private static let udpProviders: Set<UInt32> = [4, 5]
-    private static let addAllSources: UInt32 = 1_002
-    private static let getUpdate: UInt32 = 1_007
-    private static let successResponse: UInt32 = 0
-    private static let errorResponse: UInt32 = 1
-    private static let sourceRemoved: UInt32 = 10_002
-    private static let sourceUpdate: UInt32 = 10_006
-    private static let extendedSourceUpdate: UInt32 = 10_007
-    private static let updateContext: UInt64 = 0x4343_5049
-    private static let allSources = UInt64.max
-    private static let continuationFlag: UInt16 = 1 << 1
-    private static let acceptAllNonzeroSources: UInt64 = 0x0051_FFFF
-    private static let maximumSources = 4_096
-    private static let maximumCachedProcesses = 2_048
-    private static let maximumMessageSize = 4_096
-    private static let receiveBufferSize: Int32 = 256 * 1_024
-    private static let responseWindowNanoseconds: UInt64 = 100_000_000
+    private static let updateContext: UInt64 = 0x4343_5049, continuationFlag: UInt16 = 1 << 1
+    private static let maximumSources = 4_096, maximumCachedProcesses = 2_048
 
     private var descriptor: Int32 = -1
-    private var sources = [UInt64: Source]()
+    private var sources = [UInt64: (pid: Int32, usage: NetworkUsage)]()
     private var closedUsage = [Int32: NetworkUsage]()
     private var updatePending = false
     private(set) var errorCode: Int32 = 0
@@ -62,16 +28,11 @@ final class NetworkSampler {
         if descriptor < 0, !open() { return nil }
         updatePending = true
         guard sendUpdate(), drainResponses() else {
-            if errorCode == 0 { errorCode = errno == 0 ? EIO : errno }
-            close()
+            fail()
             return nil
         }
-
         var totals = closedUsage
-        for source in sources.values {
-            guard let pid = source.pid else { continue }
-            totals[pid, default: NetworkUsage()].add(source.usage)
-        }
+        for source in sources.values { totals[source.pid, default: NetworkUsage()].add(source.usage) }
         return totals
     }
 
@@ -83,113 +44,88 @@ final class NetworkSampler {
         updatePending = false
     }
 
+    private func fail() {
+        if errorCode == 0 { errorCode = errno == 0 ? EIO : errno }
+        close()
+    }
+
+    private func recordErrno() -> Bool {
+        errorCode = errno
+        return false
+    }
+
     private func open() -> Bool {
-        let socketDescriptor = socket(PF_SYSTEM, SOCK_DGRAM, Self.protocolControl)
-        guard socketDescriptor >= 0 else { errorCode = errno; return false }
-        descriptor = socketDescriptor
-        var receiveBufferSize = Self.receiveBufferSize
-        let configured = withUnsafePointer(to: &receiveBufferSize) {
-            setsockopt(
-                descriptor,
-                SOL_SOCKET,
-                SO_RCVBUF,
-                $0,
-                socklen_t(MemoryLayout<Int32>.size)
-            ) == 0
-        }
-        guard configured,
-              connectControlSocket(),
-              Self.providers.allSatisfy({ sendAddAll(provider: $0) }) else {
-            if errorCode == 0 { errorCode = errno == 0 ? EIO : errno }
-            close()
-            return false
-        }
-        return true
+        let fd = socket(PF_SYSTEM, SOCK_DGRAM, 2)
+        guard fd >= 0 else { return recordErrno() }
+        descriptor = fd
+        var receiveBufferSize: Int32 = 256 * 1_024
+        let subscribed = setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &receiveBufferSize, socklen_t(MemoryLayout<Int32>.size)) == 0
+            && connectControlSocket()
+            && ([2, 3, 4, 5] as [UInt32]).allSatisfy { provider in
+                sendNStat(type: 1_002, context: UInt64(provider), count: 56) {
+                    store(UInt64(0x0051_FFFF), in: &$0, at: 16)
+                    store(provider, in: &$0, at: 32)
+                }
+            }
+        if !subscribed { fail() }
+        return subscribed
     }
 
     private func connectControlSocket() -> Bool {
         var control = [UInt8](repeating: 0, count: 100)
-        let name = Array(Self.controlName.utf8)
-        guard name.count < 96 else { return false }
+        let name = Array("com.apple.network.statistics".utf8)
         control.replaceSubrange(4..<(4 + name.count), with: name)
-        let result = control.withUnsafeMutableBytes { buffer -> Int32 in
-            guard let address = buffer.baseAddress else { return -1 }
-            let pointer: UnsafeMutableRawPointer = address
-            return Darwin.ioctl(descriptor, Self.controlInfoRequest, pointer)
-        }
-        guard result == 0 else {
-            errorCode = errno
-            return false
-        }
-        guard let identifier = control.withUnsafeBytes({ $0.inspectorLoad(UInt32.self, at: 0) }) else {
-            errorCode = EIO
-            return false
-        }
-
+        guard control.withUnsafeMutableBytes({ Darwin.ioctl(descriptor, 0xC0644E03, $0.baseAddress!) }) == 0 else { return recordErrno() }
         var address = [UInt8](repeating: 0, count: 32)
-        address[0] = UInt8(address.count)
-        address[1] = UInt8(PF_SYSTEM)
-        store(Self.systemControlAddress, in: &address, at: 2)
-        store(identifier, in: &address, at: 4)
-        let connected = address.withUnsafeBytes {
-            Darwin.connect(
-                descriptor,
-                $0.baseAddress!.assumingMemoryBound(to: sockaddr.self),
-                socklen_t(address.count)
-            ) == 0
-        }
-        if !connected { errorCode = errno }
-        return connected
-    }
-
-    private func sendAddAll(provider: UInt32) -> Bool {
-        var message = header(type: Self.addAllSources, context: UInt64(provider), count: 56)
-        store(Self.acceptAllNonzeroSources, in: &message, at: 16)
-        store(provider, in: &message, at: 32)
-        let result = send(message)
-        if !result { errorCode = errno }
-        return result
+        (address[0], address[1]) = (32, UInt8(PF_SYSTEM))
+        store(UInt16(2), in: &address, at: 2)
+        store(control.withUnsafeBytes { $0.read(UInt32.self, at: 0) }, in: &address, at: 4)
+        return address.withUnsafeBytes {
+            Darwin.connect(descriptor, $0.baseAddress!.assumingMemoryBound(to: sockaddr.self), socklen_t(address.count)) == 0
+        } || recordErrno()
     }
 
     private func sendUpdate() -> Bool {
-        var message = header(
-            type: Self.getUpdate,
-            context: Self.updateContext,
-            count: 24,
-            flags: Self.continuationFlag
-        )
-        store(Self.allSources, in: &message, at: 16)
-        return send(message)
-    }
-
-    private func send(_ message: [UInt8]) -> Bool {
-        message.withUnsafeBytes {
-            Darwin.write(descriptor, $0.baseAddress, $0.count) == $0.count
+        sendNStat(type: 1_007, context: Self.updateContext, count: 24, flags: Self.continuationFlag) {
+            store(UInt64.max, in: &$0, at: 16)
         }
     }
 
+    private func sendNStat(type: UInt32, context: UInt64, count: Int, flags: UInt16 = 0, setup: (inout [UInt8]) -> Void) -> Bool {
+        var message = [UInt8](repeating: 0, count: count)
+        store(context, in: &message, at: 0)
+        store(type, in: &message, at: 8)
+        store(UInt16(count), in: &message, at: 12)
+        store(flags, in: &message, at: 14)
+        setup(&message)
+        return Darwin.write(descriptor, message, count) == count
+    }
+
     private func drainResponses() -> Bool {
-        let deadline = DispatchTime.now().uptimeNanoseconds + Self.responseWindowNanoseconds
-        var message = [UInt8](repeating: 0, count: Self.maximumMessageSize)
+        let deadline = DispatchTime.now().uptimeNanoseconds + 100_000_000
+        var message = [UInt8](repeating: 0, count: 4_096)
         while true {
             let now = DispatchTime.now().uptimeNanoseconds
             guard now < deadline else { return !updatePending }
-            let remaining = deadline - now
             var item = pollfd(fd: descriptor, events: Int16(POLLIN), revents: 0)
-            let timeout = Int32(max(1, min(100, remaining / 1_000_000)))
-            let ready = poll(&item, 1, timeout)
+            let ready = poll(&item, 1, Int32(max(1, min(100, (deadline - now) / 1_000_000))))
             if ready == 0 { return !updatePending }
             if ready < 0 {
                 if errno == EINTR { continue }
                 return false
             }
-            let count = message.withUnsafeMutableBytes {
-                Darwin.read(descriptor, $0.baseAddress, $0.count)
-            }
+            let count = Darwin.read(descriptor, &message, message.count)
             guard count > 0 else { return false }
             autoreleasepool {
-                message.withUnsafeBytes {
-                    handleDatagram(UnsafeRawBufferPointer(rebasing: $0[..<count]))
+                message.withUnsafeBytes { raw in
+                    let bytes = UnsafeRawBufferPointer(rebasing: raw[..<count])
+                    var offset = 0
+                    while offset + 16 <= bytes.count {
+                        let size = Int(bytes.read(UInt16.self, at: offset + 12))
+                        guard size >= 16, size <= bytes.count - offset else { return }
+                        handle(UnsafeRawBufferPointer(rebasing: bytes[offset..<(offset + size)]))
+                        offset += size
+                    }
                 }
             }
             if errorCode != 0 { return false }
@@ -197,102 +133,45 @@ final class NetworkSampler {
         }
     }
 
-    private func handleDatagram(_ bytes: UnsafeRawBufferPointer) {
-        var offset = 0
-        while offset + 16 <= bytes.count {
-            guard let length = bytes.inspectorLoad(UInt16.self, at: offset + 12) else { return }
-            let count = Int(length)
-            guard count >= 16, count <= bytes.count - offset else { return }
-            handle(UnsafeRawBufferPointer(rebasing: bytes[offset..<(offset + count)]))
-            offset += count
-        }
-    }
-
     private func handle(_ bytes: UnsafeRawBufferPointer) {
-        guard let type = bytes.inspectorLoad(UInt32.self, at: 8) else { return }
-        if type == Self.successResponse,
-           bytes.inspectorLoad(UInt64.self, at: 0) == Self.updateContext {
-            let flags = bytes.inspectorLoad(UInt16.self, at: 14) ?? 0
-            if flags & Self.continuationFlag == 0 {
+        switch bytes.read(UInt32.self, at: 8) {
+        case 0 where bytes.read(UInt64.self, at: 0) == Self.updateContext:
+            if bytes.read(UInt16.self, at: 14) & Self.continuationFlag == 0 {
                 updatePending = false
             } else if !sendUpdate() {
                 errorCode = errno == 0 ? EIO : errno
             }
-            return
-        }
-        if type == Self.errorResponse {
-            let code = bytes.inspectorLoad(UInt32.self, at: 16) ?? UInt32(EIO)
-            errorCode = Int32(code)
-            return
-        }
-        guard let reference = bytes.inspectorLoad(UInt64.self, at: 16) else { return }
-        switch type {
-        case Self.sourceRemoved:
-            guard let source = sources.removeValue(forKey: reference),
-                  let pid = source.pid else { return }
-            guard closedUsage[pid] != nil
-                    || closedUsage.count < Self.maximumCachedProcesses else { return }
-            closedUsage[pid, default: NetworkUsage()].add(source.usage)
-        case Self.sourceUpdate, Self.extendedSourceUpdate:
-            guard sources[reference] != nil || sources.count < Self.maximumSources,
-                  let provider = bytes.inspectorLoad(UInt32.self, at: 144),
-                  let pid = processID(provider: provider, bytes: bytes),
-                  let usage = usage(bytes: bytes) else { return }
-            sources[reference] = Source(pid: pid, usage: usage)
+        case 1:
+            errorCode = Int32(bitPattern: bytes.inspectorLoad(UInt32.self, at: 16) ?? UInt32(EIO))
+        case 10_002:
+            guard let ref: UInt64 = bytes.inspectorLoad(at: 16),
+                  let source = sources.removeValue(forKey: ref),
+                  closedUsage[source.pid] != nil || closedUsage.count < Self.maximumCachedProcesses else { return }
+            closedUsage[source.pid, default: NetworkUsage()].add(source.usage)
+        case 10_006, 10_007:
+            guard let ref: UInt64 = bytes.inspectorLoad(at: 16),
+                  sources[ref] != nil || sources.count < Self.maximumSources,
+                  let provider: UInt32 = bytes.inspectorLoad(at: 144),
+                  let pid = processID(provider: provider, bytes: bytes) else { return }
+            sources[ref] = (pid, NetworkUsage(
+                bytesReceived: bytes.read(at: 40), bytesSent: bytes.read(at: 56),
+                packetsReceived: bytes.read(at: 32), packetsSent: bytes.read(at: 48)
+            ))
         default:
             break
         }
     }
 
-    private func processID(
-        provider: UInt32,
-        bytes: UnsafeRawBufferPointer
-    ) -> Int32? {
-        let offsets: (effective: Int, owner: Int)
-        if Self.tcpProviders.contains(provider) {
-            offsets = (272, 268)
-        } else if Self.udpProviders.contains(provider) {
-            offsets = (348, 280)
-        } else {
-            return nil
-        }
-        let effective = bytes.inspectorLoad(Int32.self, at: offsets.effective) ?? 0
-        let owner = bytes.inspectorLoad(Int32.self, at: offsets.owner) ?? 0
-        let pid = effective > 0 ? effective : owner
+    private func processID(provider: UInt32, bytes: UnsafeRawBufferPointer) -> Int32? {
+        let offsets: (Int, Int)? = provider == 2 || provider == 3 ? (272, 268) : provider == 4 || provider == 5 ? (348, 280) : nil
+        guard let (effOff, pidOff) = offsets else { return nil }
+        let effective = bytes.inspectorLoad(Int32.self, at: effOff) ?? 0
+        let pid = effective > 0 ? effective : (bytes.inspectorLoad(Int32.self, at: pidOff) ?? 0)
         return pid > 0 ? pid : nil
-    }
-
-    private func usage(bytes: UnsafeRawBufferPointer) -> NetworkUsage? {
-        guard let packetsReceived = bytes.inspectorLoad(UInt64.self, at: 32),
-              let bytesReceived = bytes.inspectorLoad(UInt64.self, at: 40),
-              let packetsSent = bytes.inspectorLoad(UInt64.self, at: 48),
-              let bytesSent = bytes.inspectorLoad(UInt64.self, at: 56) else { return nil }
-        return NetworkUsage(
-            bytesReceived: bytesReceived,
-            bytesSent: bytesSent,
-            packetsReceived: packetsReceived,
-            packetsSent: packetsSent
-        )
-    }
-
-    private func header(
-        type: UInt32,
-        context: UInt64,
-        count: Int,
-        flags: UInt16 = 0
-    ) -> [UInt8] {
-        var message = [UInt8](repeating: 0, count: count)
-        store(context, in: &message, at: 0)
-        store(type, in: &message, at: 8)
-        store(UInt16(count), in: &message, at: 12)
-        store(flags, in: &message, at: 14)
-        return message
     }
 
     private func store<T>(_ value: T, in bytes: inout [UInt8], at offset: Int) {
         var value = value
-        withUnsafeBytes(of: &value) {
-            bytes.replaceSubrange(offset..<(offset + $0.count), with: $0)
-        }
+        withUnsafeBytes(of: &value) { bytes.replaceSubrange(offset..<(offset + $0.count), with: $0) }
     }
 }

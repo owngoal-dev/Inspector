@@ -58,7 +58,7 @@ make deb-all          # both packages
 make harness          # data-layer tests on Mac
 ```
 
-Contributor notes are in [AGENTS.md](AGENTS.md). Daemon design is in [Documents/Daemon-XPC-Architecture.md](Documents/Daemon-XPC-Architecture.md).
+Contributor notes are in [AGENTS.md](AGENTS.md).
 
 ## License
 
