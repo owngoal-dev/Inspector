@@ -58,7 +58,7 @@ make deb-all          # 两个软件包
 make harness          # 在 Mac 上运行数据层测试
 ```
 
-贡献说明见 [AGENTS.md](AGENTS.md)。守护进程设计见 [Documents/Daemon-XPC-Architecture.md](Documents/Daemon-XPC-Architecture.md)。
+贡献说明见 [AGENTS.md](AGENTS.md)。守护进程设计见 `Inspectord/`。
 
 ## 许可证
 

@@ -9,6 +9,7 @@ enum DataLayerHarness {
         testBootstrapAgnosticClientPaths()
         testXPCTypeShims()
         try testSnapshotRoundTrip()
+        try testProcessRecordWireJSONContract()
         try testDetailRoundTrip()
         try testAvailabilityAndSandboxDistinction()
         try testDetailStatusesAndPartialTruncationRoundTrip()
@@ -159,6 +160,66 @@ enum DataLayerHarness {
         ]
         expect(wireKeys.allSatisfy { !$0.isEmpty }, "wire keys must be non-empty")
         expect(Set(wireKeys).count == wireKeys.count, "wire keys must be pairwise distinct")
+
+        let dataErrors: [InspectorDataError] = [
+            .disconnected,
+            .alreadyActive,
+            .busy,
+            .invalidReply,
+            .rejected(.invalidRequest),
+            .rejected(.busy),
+            .transportFailure,
+            .malformedSnapshot,
+        ]
+        for i in dataErrors.indices {
+            for j in dataErrors.indices {
+                expect(
+                    (dataErrors[i] == dataErrors[j]) == (i == j),
+                    "InspectorDataError cases must remain pairwise distinct"
+                )
+            }
+        }
+
+        let expectedFDKinds: [(UInt32, FileDescriptorKind)] = [
+            (1, .vnode),
+            (2, .socket),
+            (5, .kqueue),
+            (6, .pipe),
+        ]
+        for (raw, expected) in expectedFDKinds {
+            expect(FileDescriptorKind(rawValue: raw) == expected, "FD kind raw value \(raw) must decode to \(expected)")
+            let verifiedRaw: UInt32
+            switch expected {
+            case .vnode: verifiedRaw = 1
+            case .socket: verifiedRaw = 2
+            case .kqueue: verifiedRaw = 5
+            case .pipe: verifiedRaw = 6
+            }
+            expect(expected.rawValue == verifiedRaw, "FD kind rawValue must match closed table")
+        }
+        let validFDRaws = Set(expectedFDKinds.map(\.0))
+        for raw: UInt32 in 0...16 {
+            expect(
+                (FileDescriptorKind(rawValue: raw) != nil) == validFDRaws.contains(raw),
+                "unknown FileDescriptorKind raw value \(raw) must fail closed"
+            )
+        }
+
+        let expectedSandboxStatuses: [(Int8, ProcessSandboxStatus)] = [
+            (-1, .unavailable),
+            (0, .unrestricted),
+            (1, .sandboxed),
+        ]
+        let validSandboxRaws = Set(expectedSandboxStatuses.map(\.0))
+        for (raw, expected) in expectedSandboxStatuses {
+            expect(ProcessSandboxStatus(rawValue: raw) == expected, "sandbox status \(raw) must decode to \(expected)")
+        }
+        for raw: Int8 in -8...8 {
+            expect(
+                (ProcessSandboxStatus(rawValue: raw) != nil) == validSandboxRaws.contains(raw),
+                "unknown ProcessSandboxStatus raw value \(raw) must fail closed"
+            )
+        }
     }
 
     private static func testBootstrapAgnosticClientPaths() {
@@ -294,6 +355,38 @@ enum DataLayerHarness {
         let encoded = try SnapshotWireCodec.encode(snapshot)
         let decoded = try SnapshotWireCodec.decode(encoded)
         expect(decoded == snapshot, "snapshot codec must preserve every field")
+    }
+
+    private static func testProcessRecordWireJSONContract() throws {
+        var standardOnly = ProcessRecord(pid: 512)
+        standardOnly.parentPID = 1
+        standardOnly.userID = 501
+        standardOnly.threadCount = 4
+        standardOnly.residentSize = 1_048_576
+        standardOnly.name = "sample"
+        standardOnly.availability = [.bsd, .task]
+
+        let wireData = try SnapshotWireCodec.encode(standardOnly)
+        guard let json = try JSONSerialization.jsonObject(with: wireData) as? [String: Any] else {
+            expect(false, "encoded ProcessRecord must be a JSON object")
+            return
+        }
+        expect((json["pid"] as? Int) == 512, "wire JSON must encode pid")
+        expect((json["parentPID"] as? Int) == 1, "wire JSON must encode parentPID")
+        expect((json["userID"] as? Int) == 501, "wire JSON must encode userID")
+        expect((json["threadCount"] as? Int) == 4, "wire JSON must encode threadCount")
+        expect((json["residentSize"] as? Int) == 1_048_576, "wire JSON must encode residentSize")
+        expect((json["name"] as? String) == "sample", "wire JSON must encode name")
+        expect(
+            json["ppid"] == nil && json["uid"] == nil && json["threads"] == nil && json["residentBytes"] == nil,
+            "wire ProcessRecord uses full wire property names, not narrow CLI summary aliases"
+        )
+        expect(
+            (json["sandboxStatus"] as? Int) == Int(ProcessSandboxStatus.unavailable.rawValue)
+                && (json["executablePath"] as? String) == ""
+                && ((json["arguments"] as? [String])?.isEmpty == true),
+            "standard-sampled ProcessRecord keeps uncollected wire placeholders and must not be dumped directly as a narrow list schema"
+        )
     }
 
     private static func testDetailRoundTrip() throws {

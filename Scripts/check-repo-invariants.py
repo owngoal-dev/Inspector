@@ -90,6 +90,35 @@ STRING_LOCALIZED_RE = re.compile(
 )
 SWIFT_STRING_LITERAL_RE = re.compile(r'"((?:[^"\\\n]|\\.)*)"')
 
+SHARED_FUNC_RE = re.compile(
+    r"(?:^|[;{}]\s*)"
+    r"(?P<mods>(?:(?:@\w+(?:\([^)]*\))?|\b(?:public|internal|private|fileprivate|static|class|mutating|nonmutating|override|final|async)\b)\s+)*)"
+    r"func\s+(?P<name>[A-Za-z_]\w*)\s*(?:<[^>]*>)?\s*\((?P<params>[^)]*)\)",
+    re.MULTILINE,
+)
+SHARED_STATIC_BINDING_RE = re.compile(
+    r"(?:^|[;{}]\s*)"
+    r"(?P<mods>(?:(?:public|internal|private|fileprivate)\s+)*)"
+    r"static\s+(?:let|var)\s+(?P<rest>[^\n;{}]+)",
+    re.MULTILINE,
+)
+SHARED_ENUM_RE = re.compile(
+    r"(?:^|[;{}]\s*)"
+    r"(?P<mods>(?:(?:public|internal|private|fileprivate|indirect)\s+)*)"
+    r"enum\s+(?P<name>[A-Za-z_]\w*)\b[^{;\n]*",
+    re.MULTILINE,
+)
+CLI_COMMAND_RE = re.compile(
+    r"\bstruct\s+(?P<name>[A-Za-z_]\w*)\s*:\s*[^{;\n]*\bAsyncParsableCommand\b[^{;\n]*"
+)
+ENCODABLE_STRUCT_RE = re.compile(
+    r"\bstruct\s+(?P<name>[A-Za-z_]\w*)\s*:\s*[^{;\n]*\b(?:Encodable|Codable)\b[^{;\n]*"
+)
+CODING_KEYS_ENUM_RE = re.compile(
+    r"\benum\s+CodingKeys\s*:\s*[^{;\n]*\bCodingKey\b[^{;\n]*"
+)
+LIST_JSON_REQUIRED_FIELDS = ("pid", "ppid", "uid", "threads", "residentBytes", "name")
+
 
 def strip_swift(text: str, *, blank_strings: bool = False) -> str:
     """Blank Swift comments (and optionally string bodies), keeping line numbers."""
@@ -238,6 +267,112 @@ def rel_path(root: Path, path: Path) -> str:
 
 def line_at(text: str, offset: int) -> int:
     return text.count("\n", 0, offset) + 1
+
+
+def split_top_level(text: str, sep: str = ",") -> list[str]:
+    """Split text on `sep` only when outside (), [], {}, and generic <>."""
+    parts: list[str] = []
+    depth_paren = depth_bracket = depth_brace = depth_angle = 0
+    start = 0
+    n = len(text)
+    for i, ch in enumerate(text):
+        if ch == "(":
+            depth_paren += 1
+        elif ch == ")":
+            depth_paren = max(0, depth_paren - 1)
+        elif ch == "[":
+            depth_bracket += 1
+        elif ch == "]":
+            depth_bracket = max(0, depth_bracket - 1)
+        elif ch == "{":
+            depth_brace += 1
+        elif ch == "}":
+            depth_brace = max(0, depth_brace - 1)
+        elif ch == "<":
+            prev_ch = text[i - 1] if i > 0 else ""
+            next_ch = text[i + 1] if i + 1 < n else ""
+            if (prev_ch.isalnum() or prev_ch == "_") and (next_ch.isalnum() or next_ch in "_[("):
+                depth_angle += 1
+        elif ch == ">" and depth_angle > 0:
+            prev_ch = text[i - 1] if i > 0 else ""
+            if prev_ch not in ("-", ">", "="):
+                depth_angle -= 1
+        elif (
+            ch == sep
+            and depth_paren == 0
+            and depth_bracket == 0
+            and depth_brace == 0
+            and depth_angle == 0
+        ):
+            parts.append(text[start:i])
+            start = i + 1
+    parts.append(text[start:])
+    return parts
+
+
+def extract_braced_blocks(
+    code: str, header_re: re.Pattern[str]
+) -> list[tuple[re.Match[str], int, int]]:
+    """Find matches of header_re followed by '{ ... }' and return (match, body_start, body_end)."""
+    blocks: list[tuple[re.Match[str], int, int]] = []
+    n = len(code)
+    for match in header_re.finditer(code):
+        brace_open = code.find("{", match.end())
+        if brace_open < 0:
+            continue
+        between = code[match.end() : brace_open]
+        if ";" in between or "}" in between:
+            continue
+        depth = 0
+        i = brace_open
+        while i < n:
+            if code[i] == "{":
+                depth += 1
+            elif code[i] == "}":
+                depth -= 1
+                if depth == 0:
+                    blocks.append((match, brace_open + 1, i))
+                    break
+            i += 1
+    return blocks
+
+
+def top_level_statements(body: str) -> list[tuple[int, str]]:
+    """Return (offset, statement) pairs at brace depth 0 of a Swift type body."""
+    statements: list[tuple[int, str]] = []
+    depth = 0
+    buf: list[str] = []
+    stmt_start = 0
+    for idx, ch in enumerate(body):
+        if ch == "{":
+            if depth == 0:
+                buf.append("{")
+            depth += 1
+        elif ch == "}":
+            depth = max(0, depth - 1)
+            if depth == 0:
+                buf.append("}")
+                stmt = "".join(buf).strip()
+                if stmt:
+                    statements.append((stmt_start, stmt))
+                buf = []
+                stmt_start = idx + 1
+        elif depth == 0:
+            if ch in ("\n", ";"):
+                stmt = "".join(buf).strip()
+                if stmt:
+                    statements.append((stmt_start, stmt))
+                buf = []
+                stmt_start = idx + 1
+            else:
+                if not buf and ch.isspace():
+                    stmt_start = idx + 1
+                else:
+                    buf.append(ch)
+    stmt = "".join(buf).strip()
+    if stmt:
+        statements.append((stmt_start, stmt))
+    return statements
 
 
 # 1. No hardcoded /var/jb install prefix in Swift sources.
@@ -593,6 +728,240 @@ def check_localization_catalog(root: Path) -> list[str]:
     return violations
 
 
+# 11. Every non-private function, static member, and enum case in Shared/ must be exercised in DataLayerHarness.
+def check_shared_harness_coverage(root: Path) -> list[str]:
+    violations: list[str] = []
+    harness_path = root / "Tests" / "DataLayerHarness.swift"
+    if not harness_path.is_file():
+        return ["Tests/DataLayerHarness.swift is missing"]
+
+    harness_code = strip_swift(
+        harness_path.read_text(encoding="utf-8", errors="replace"),
+        blank_strings=True,
+    )
+
+    for path in swift_files(root, ("Shared",)):
+        code = strip_swift(
+            path.read_text(encoding="utf-8", errors="replace"),
+            blank_strings=True,
+        )
+        rel = rel_path(root, path)
+
+        # Non-private functions in Shared/ must be called in DataLayerHarness.
+        seen_funcs: set[str] = set()
+        for match in SHARED_FUNC_RE.finditer(code):
+            mods = match.group("mods") or ""
+            if re.search(r"\b(?:private|fileprivate)\b", mods):
+                continue
+            name = match.group("name")
+            params = match.group("params") or ""
+            if (name == "encode" and "Encoder" in params) or (
+                name == "hash" and "Hasher" in params
+            ):
+                continue
+            if name in seen_funcs:
+                continue
+            seen_funcs.add(name)
+            if not re.search(rf"\b{re.escape(name)}\s*(?:<[^>]*>)?\s*\(", harness_code):
+                line = line_at(code, match.start("name"))
+                violations.append(
+                    f"{rel}:{line}: non-private function '{name}' in Shared/ is not exercised in "
+                    "Tests/DataLayerHarness.swift"
+                )
+
+        # Non-private static let/var members in Shared/ must be referenced in DataLayerHarness.
+        for match in SHARED_STATIC_BINDING_RE.finditer(code):
+            mods = match.group("mods") or ""
+            if re.search(r"\b(?:private|fileprivate)\b", mods):
+                continue
+            rest = match.group("rest")
+            line = line_at(code, match.start("rest"))
+            for item in split_top_level(rest, ","):
+                ident_match = re.match(r"^\s*([A-Za-z_]\w*)\b", item)
+                if not ident_match:
+                    continue
+                ident = ident_match.group(1)
+                if not re.search(rf"\.{re.escape(ident)}\b", harness_code):
+                    violations.append(
+                        f"{rel}:{line}: static member '{ident}' in Shared/ is not referenced in "
+                        "Tests/DataLayerHarness.swift"
+                    )
+
+        # Non-private enum cases in Shared/ (excluding CodingKeys) must be exercised in DataLayerHarness.
+        for match, body_start, body_end in extract_braced_blocks(code, SHARED_ENUM_RE):
+            mods = match.group("mods") or ""
+            enum_name = match.group("name")
+            if enum_name == "CodingKeys" or re.search(r"\b(?:private|fileprivate)\b", mods):
+                continue
+            body = code[body_start:body_end]
+            for stmt_offset, stmt in top_level_statements(body):
+                case_match = re.match(r"^(?:indirect\s+)?case\s+(.+)$", stmt)
+                if not case_match:
+                    continue
+                line = line_at(code, body_start + stmt_offset)
+                for item in split_top_level(case_match.group(1), ","):
+                    ident_match = re.match(r"^\s*([A-Za-z_]\w*)\b", item)
+                    if not ident_match:
+                        continue
+                    case_name = ident_match.group(1)
+                    if not re.search(rf"\.{re.escape(case_name)}\b", harness_code):
+                        violations.append(
+                            f"{rel}:{line}: enum case '{enum_name}.{case_name}' in Shared/ is not "
+                            "exercised in Tests/DataLayerHarness.swift"
+                        )
+    return violations
+
+
+def _extract_encodable_fields(body_code: str, body_no_comments: str) -> set[str]:
+    """Extract JSON key names emitted by an Encodable/Codable Swift struct."""
+    coding_keys_blocks = extract_braced_blocks(body_code, CODING_KEYS_ENUM_RE)
+    if coding_keys_blocks:
+        fields: set[str] = set()
+        for _, ks, ke in coding_keys_blocks:
+            for _, stmt in top_level_statements(body_no_comments[ks:ke]):
+                case_match = re.match(r"^case\s+(.+)$", stmt)
+                if not case_match:
+                    continue
+                for item in split_top_level(case_match.group(1), ","):
+                    override = re.match(
+                        r'^\s*([A-Za-z_]\w*)\s*=\s*"((?:[^"\\\n]|\\.)*)"', item
+                    )
+                    if override:
+                        decoded = decode_swift_literal(override.group(2))
+                        fields.add(decoded if decoded is not None else override.group(2))
+                        continue
+                    ident = re.match(r"^\s*([A-Za-z_]\w*)\b", item)
+                    if ident:
+                        fields.add(ident.group(1))
+        return fields
+
+    fields = set()
+    for _, stmt in top_level_statements(body_code):
+        if "{" in stmt:
+            continue  # skip computed properties, nested types, functions, initializers
+        prop_match = re.match(
+            r"^(?:(?:@\w+(?:\([^)]*\))?|\b(?:public|internal|private|fileprivate|weak|unowned)\b)\s+)*"
+            r"(let|var)\s+(.+)$",
+            stmt,
+        )
+        if not prop_match:
+            continue
+        for item in split_top_level(prop_match.group(2), ","):
+            ident = re.match(r"^\s*([A-Za-z_]\w*)\b", item)
+            if ident:
+                fields.add(ident.group(1))
+    return fields
+
+
+# 12. CLI JSON output contracts (full collectors for raw ProcessRecord; projected schema for `list --json`).
+def check_cli_json_contracts(root: Path) -> list[str]:
+    violations: list[str] = []
+    cli_files = swift_files(root, ("InspectorCLI",))
+    if not cli_files:
+        return []
+
+    encodable_field_sets: list[tuple[str, set[str]]] = []
+    for path in cli_files + swift_files(root, ("Shared",)):
+        raw = path.read_text(encoding="utf-8", errors="replace")
+        no_comments = strip_swift(raw, blank_strings=False)
+        code_only = strip_swift(raw, blank_strings=True)
+        for match, bs, be in extract_braced_blocks(code_only, ENCODABLE_STRUCT_RE):
+            fields = _extract_encodable_fields(code_only[bs:be], no_comments[bs:be])
+            if fields:
+                encodable_field_sets.append((match.group("name"), fields))
+
+    for path in cli_files:
+        raw = path.read_text(encoding="utf-8", errors="replace")
+        no_comments = strip_swift(raw, blank_strings=False)
+        code_only = strip_swift(raw, blank_strings=True)
+        rel = rel_path(root, path)
+
+        for match, bs, be in extract_braced_blocks(code_only, CLI_COMMAND_RE):
+            cmd_name = match.group("name")
+            cmd_line = line_at(code_only, match.start())
+            body_code = code_only[bs:be]
+            body_no_comments = no_comments[bs:be]
+
+            if cmd_name == "InspectProcess":
+                if re.search(r"\b(?:printJSON\s*\(|JSONEncoder\b)", body_code):
+                    if not re.search(r"\bcollectors\s*:\s*\.all\b", body_code):
+                        violations.append(
+                            f"{rel}:{cmd_line}: InspectProcess emits raw ProcessRecord JSON and "
+                            "must request 'collectors: .all'"
+                        )
+            elif cmd_name == "ListProcesses":
+                has_json_path = bool(
+                    re.search(r"\b(?:printJSON\s*\(|JSONEncoder\b)", body_code)
+                    or re.search(
+                        r"@(?:Flag|Option)\b[^\n]*\bjson\b",
+                        body_no_comments,
+                        re.IGNORECASE,
+                    )
+                )
+                if not has_json_path:
+                    continue
+
+                for var_match in re.finditer(
+                    r"\blet\s+([A-Za-z_]\w*)\s*=[^\n]*\.processes\b", body_code
+                ):
+                    var_name = var_match.group(1)
+                    if re.search(
+                        rf"\b(?:printJSON|encode)\s*\(\s*{re.escape(var_name)}\s*\)",
+                        body_code,
+                    ):
+                        violations.append(
+                            f"{rel}:{cmd_line}: ListProcesses must not pass raw ProcessRecord "
+                            f"array '{var_name}' directly to JSON output; project a dedicated "
+                            f"Encodable summary record with fields {LIST_JSON_REQUIRED_FIELDS}"
+                        )
+
+                required = set(LIST_JSON_REQUIRED_FIELDS)
+                inline_dict_keys = {
+                    lit.group(1)
+                    for lit in re.finditer(r'"([A-Za-z_]\w*)"\s*:', body_no_comments)
+                }
+                candidates = [fields for _, fields in encodable_field_sets]
+                if inline_dict_keys:
+                    candidates.append(inline_dict_keys)
+
+                if not any(required.issubset(fields) for fields in candidates):
+                    best = max(
+                        candidates,
+                        key=lambda fields: len(required & fields),
+                        default=set(),
+                    )
+                    missing = [k for k in LIST_JSON_REQUIRED_FIELDS if k not in best]
+                    violations.append(
+                        f"{rel}:{cmd_line}: ListProcesses JSON output must project an Encodable "
+                        f"summary record containing fields {LIST_JSON_REQUIRED_FIELDS}; "
+                        f"missing {missing}"
+                    )
+            elif cmd_name != "ProcessDetails":
+                if re.search(r"\bprintJSON\s*\([^\n]*\bfindProcess\s*\(", body_code):
+                    if not re.search(r"\bcollectors\s*:\s*\.all\b", body_code):
+                        violations.append(
+                            f"{rel}:{cmd_line}: {cmd_name} emits raw ProcessRecord JSON and "
+                            "must request 'collectors: .all'"
+                        )
+    return violations
+
+
+# 13. Centralize iOS 27.1 vertical-bar opt-in in InspectorMenu.swift (recurring ablation defect).
+def check_single_axis_behavior_owner(root: Path) -> list[str]:
+    violations: list[str] = []
+    for path in swift_files(root, ("Inspector",)):
+        if path.name == "InspectorMenu.swift":
+            continue
+        code = strip_swift(path.read_text(encoding="utf-8", errors="replace"), blank_strings=True)
+        for match in AXIS_VERTICAL_RE.finditer(code):
+            line = line_at(code, match.start())
+            violations.append(
+                f"{rel_path(root, path)}:{line}: inline 'axisBehavior = .verticalPreferred' duplicates "
+                "InspectorMenu.swift; reuse '.preferringVerticalBar()' instead"
+            )
+    return violations
+
+
 CHECKS = (
     ("hardcoded-prefix", check_no_hardcoded_var_jb),
     ("external-tools", check_no_external_tool_spawns),
@@ -604,6 +973,9 @@ CHECKS = (
     ("packaging", check_packaging_invariants),
     ("release-pages", check_release_and_pages),
     ("localization", check_localization_catalog),
+    ("shared-harness-coverage", check_shared_harness_coverage),
+    ("cli-json-schema", check_cli_json_contracts),
+    ("single-axis-owner", check_single_axis_behavior_owner),
 )
 
 
