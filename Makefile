@@ -47,6 +47,7 @@ VERSION_APPLIER     := $(ROOT_DIR)/Scripts/apply-version.sh
 DEB_VERIFIER        := $(ROOT_DIR)/Scripts/verify-deb.sh
 ACCESSIBILITY_GATE  := $(ROOT_DIR)/Scripts/check-accessibility.py
 STALE_STRINGS_GATE  := $(ROOT_DIR)/Scripts/check-stale-strings.py
+INVARIANTS_GATE     := $(ROOT_DIR)/Scripts/check-repo-invariants.py
 FLOOR_AUDIT         := $(ROOT_DIR)/Scripts/audit-ios-floor.sh
 # Everything the Inspector app target compiles, which is where UIKit views
 # live. The daemon and the CLI have no views, and the harnesses are not shipped.
@@ -156,6 +157,8 @@ check:
 	@# commit as one green line. Fix it with Scripts/prune-xcstrings.py.
 	@test -x "$(STALE_STRINGS_GATE)" || { echo "error: check-stale-strings.py is not executable" >&2; exit 66; }
 	@"$(STALE_STRINGS_GATE)" "$(ROOT_DIR)/Inspector"
+	@test -x "$(INVARIANTS_GATE)" || { echo "error: check-repo-invariants.py is not executable" >&2; exit 66; }
+	@"$(INVARIANTS_GATE)" "$(ROOT_DIR)"
 	@plutil -lint "$(ENTITLEMENTS)"
 	@plutil -lint "$(DAEMON_ENTITLEMENTS)" "$(CLI_ENTITLEMENTS)" "$(LAUNCH_DAEMON)"
 	@for hook in postinst prerm postrm; do \
