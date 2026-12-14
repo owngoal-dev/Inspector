@@ -1,15 +1,8 @@
 import UIKit
 
-// Every cold launch starts with fresh scenes, regardless of its launch source.
-// Do this before UIKit reads saved sessions; background resumes do not run main.
 do {
-    if let bundleIdentifier = Bundle.main.bundleIdentifier {
-        let library = try FileManager.default.url(
-            for: .libraryDirectory,
-            in: .userDomainMask,
-            appropriateFor: nil,
-            create: false
-        )
+    if let bundleIdentifier = Bundle.main.bundleIdentifier,
+       let library = FileManager.default.urls(for: .libraryDirectory, in: .userDomainMask).first {
         try SceneRestorationReset.removeSavedState(in: library, bundleIdentifier: bundleIdentifier)
     }
 } catch {
