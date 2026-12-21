@@ -186,6 +186,10 @@ harness:
 	trap 'rm -f "$$harness_bin"' EXIT; \
 	xcrun --sdk macosx swiftc -swift-version 5 "$(ROOT_DIR)/Inspector/DelayedLoadingIndicator.swift" "$(ROOT_DIR)/Tests/DelayedLoadingHarness.swift" -o "$$harness_bin"; \
 	"$$harness_bin"
+	@harness_bin="$$(mktemp /tmp/inspector-mirror-harness.XXXXXX)"; \
+	trap 'rm -f "$$harness_bin"' EXIT; \
+	xcrun --sdk macosx swiftc -swift-version 5 "$(ROOT_DIR)/Inspectord/ContainerMirrorVerifier.swift" "$(ROOT_DIR)/Tests/ContainerMirrorHarness.swift" -o "$$harness_bin"; \
+	"$$harness_bin"
 
 build: check harness bump-build
 	XCBUILD_LABEL=build-ios $(XCODEBUILD) \

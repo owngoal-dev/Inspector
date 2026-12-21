@@ -4,12 +4,19 @@ import XPC
 enum PeerAuthenticator {
     private static let requiredEntitlements = [InspectorProtocol.clientEntitlement, "platform-application", "com.apple.private.security.no-sandbox"]
 
-    private static let installedClientPaths: [String] = {
+    private static let installRoot: String? = {
         let suffix = "/usr/libexec/inspectord"
-        guard let daemonPath = PrivateSystem.procPath(getpid()).flatMap(canonicalPath), daemonPath.hasSuffix(suffix) else { return [] }
-        let root = daemonPath.dropLast(suffix.count)
-        return InspectorProtocol.clientPaths.compactMap { canonicalPath(String(root) + $0) }
+        guard let daemonPath = PrivateSystem.procPath(getpid()).flatMap(ContainerMirrorVerifier.canonicalPath),
+              daemonPath.hasSuffix(suffix) else { return nil }
+        return String(daemonPath.dropLast(suffix.count))
     }()
+
+    private static let installedClientPaths: [String] = {
+        guard let root = installRoot else { return [] }
+        return InspectorProtocol.clientPaths.compactMap { ContainerMirrorVerifier.canonicalPath(root + $0) }
+    }()
+
+    private static let mirrorVerifier = ContainerMirrorVerifier()
 
     static func authenticate(_ connection: xpc_connection_t) -> Int32? {
         var token = audit_token_t()
@@ -19,18 +26,11 @@ enum PeerAuthenticator {
               requiredEntitlements.allSatisfy({
                   inspectorXPCCopyEntitlement($0, &token).map { xpc_get_type($0) == InspectorXPC.typeBool && xpc_bool_get_value($0) } ?? false
               }),
-              let clientPath = PrivateSystem.procPath(pid).flatMap(canonicalPath) else { return nil }
-        return installedClientPaths.contains { clientPath == $0 && isRootOwnedExecutable($0) } ? pid : nil
-    }
-
-    private static func canonicalPath(_ path: String) -> String? {
-        var buffer = [CChar](repeating: 0, count: Int(MAXPATHLEN))
-        return realpath(path, &buffer).map { _ in String(cString: buffer) }
-    }
-
-    private static func isRootOwnedExecutable(_ path: String) -> Bool {
-        var st = stat()
-        return stat(path, &st) == 0 && st.st_uid == 0 && st.st_mode & mode_t(S_IFMT) == mode_t(S_IFREG)
-            && st.st_mode & mode_t(S_IXUSR) != 0 && st.st_mode & mode_t(S_IWGRP | S_IWOTH) == 0
+              let clientPath = PrivateSystem.procPath(pid).flatMap(ContainerMirrorVerifier.canonicalPath) else { return nil }
+        return mirrorVerifier.isAuthorizedClientPath(
+            clientPath,
+            installedClientPaths: installedClientPaths,
+            installRoot: installRoot
+        ) ? pid : nil
     }
 }
