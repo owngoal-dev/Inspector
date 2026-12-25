@@ -99,7 +99,7 @@ for script in postinst prerm postrm; do
         echo "error: $script kept an unsubstituted install prefix" >&2
         exit 65
     fi
-    # `<id>2>/dev/null` is valid sh with the wrong launchctl label.
+    # `<id>2>/dev/null` is valid sh with the wrong label.
     if grep -E '[A-Za-z0-9_@]2>' <<<"$body" >/dev/null; then
         echo "error: $script has a word glued to a redirect" >&2
         exit 65
@@ -108,8 +108,8 @@ for script in postinst prerm postrm; do
 done
 
 dpkg-deb -I "$deb" postinst \
-    | grep -F "launch_plist=\"$install_prefix/Library/LaunchDaemons/\$label.plist\"" >/dev/null || {
-    echo "error: postinst does not bootstrap the installed LaunchDaemon plist" >&2
+    | grep -F "launch_daemons=\"$install_prefix/Library/LaunchDaemons\"" >/dev/null || {
+    echo "error: postinst does not load the installed LaunchDaemon plist" >&2
     exit 65
 }
 
