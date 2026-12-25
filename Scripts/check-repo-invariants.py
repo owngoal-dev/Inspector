@@ -607,12 +607,11 @@ def check_packaging_invariants(root: Path) -> list[str]:
             violations.append(f"Packaging/DEBIAN/{hook_name} is missing")
             continue
         body = strip_shell_comments(hook.read_text(encoding="utf-8", errors="replace"))
-        for domain in ("system/", "user/501/", "gui/501/"):
-            pattern = re.compile(rf"\bbootout\b[^\n]*{re.escape(domain)}")
-            if not pattern.search(body):
-                violations.append(
-                    f"Packaging/DEBIAN/{hook_name}: must boot out '{domain}' domain"
-                )
+        # One `svc remove` clears one domain, and the job can be in two.
+        if len(re.findall(r'\bsvc remove "\$label"', body)) < 2:
+            violations.append(
+                f"Packaging/DEBIAN/{hook_name}: must run 'svc remove \"$label\"' once for each domain"
+            )
 
     plist_path = root / "Packaging" / "wiki.qaq.inspectord.plist"
     if not plist_path.is_file():

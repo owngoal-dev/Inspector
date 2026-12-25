@@ -42,27 +42,47 @@ for directory in /var/mobile /var/mobile/Documents "$app_data"; do
 done
 
 # The daemon id is named once, alone on its line. A rename that swallows the
-# space before a redirect turns `system/<id> 2>/dev/null` into
-# `system/<id>2>/dev/null`: still valid sh, so `sh -n` passes, but launchctl is
-# handed the wrong label and its errors are no longer silenced.
+# space before a redirect turns `"$label" 2>/dev/null` into a word glued to
+# it: still valid sh, so `sh -n` passes, but icli is handed the wrong label
+# and its errors are no longer silenced.
 label=wiki.qaq.inspectord
 # Releases through 0.5.6 ran the daemon under this label. Their prerm leaves it
 # loaded on upgrade, holding the Mach service the new daemon needs; dpkg has
 # already removed its plist and binary by the time this runs.
 legacy_label=wiki.qaq.cocoainspectord
-launch_plist="@PREFIX@/Library/LaunchDaemons/$label.plist"
-if launchctl="$(find_tool launchctl)"; then
-    "$launchctl" bootout "system/$legacy_label" 2>/dev/null || true
-    "$launchctl" bootout "user/501/$legacy_label" 2>/dev/null || true
-    "$launchctl" bootout "gui/501/$legacy_label" 2>/dev/null || true
-    # Roothide's launchctl can land a jbroot daemon in the per-user domain
-    # even when asked for system. An upgrade that only boots out system/
-    # leaves the old instance holding the Mach service.
-    "$launchctl" bootout "system/$label" 2>/dev/null || true
-    "$launchctl" bootout "user/501/$label" 2>/dev/null || true
-    "$launchctl" bootout "gui/501/$label" 2>/dev/null || true
-    "$launchctl" enable "system/$label" 2>/dev/null || true
-    "$launchctl" bootstrap system "$launch_plist"
-fi
+launch_daemons="@PREFIX@/Library/LaunchDaemons"
+
+# Replaces whatever instance launchd holds with the one just unpacked, through
+# icli. launchctl, which loads it at a jailbreak and did for earlier versions,
+# puts the job in the system domain or the foreground user's: `svc remove`
+# takes the label out of one of them a call, and one not loaded is no error.
+# `svc bootout` returns once the old process is gone and `svc load` once
+# launchd lists the new job, and either fails when that does not happen, so
+# nothing is probed here.
+# icli reads the kernel's paths, which are not the ones roothide shows this
+# shell. The plist therefore goes by name, from the directory it is in.
+load_daemon() {
+    icli="$(find_tool icli)" || {
+        failure="icli is not installed"
+        return 1
+    }
+    "$icli" svc remove "$legacy_label" >/dev/null 2>&1 || true
+    "$icli" svc remove "$legacy_label" >/dev/null 2>&1 || true
+    attempt=1
+    while :; do
+        "$icli" svc remove "$label" >/dev/null 2>&1 || true
+        "$icli" svc remove "$label" >/dev/null 2>&1 || true
+        failure="$(cd "$launch_daemons" && "$icli" svc bootout --human "$label.plist" 2>&1)" &&
+            failure="$(cd "$launch_daemons" && "$icli" svc load --human --enable "$label.plist" 2>&1)" &&
+            return 0
+        [ "$attempt" -lt 3 ] || return 1
+        attempt=$((attempt + 1))
+        sleep 1 2>/dev/null || true
+    done
+}
+
+load_daemon || {
+    echo "warning: $label could not be loaded: $failure" >&2
+}
 
 exit 0
